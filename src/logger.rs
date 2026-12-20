@@ -96,7 +96,8 @@ impl AppLogger {
             Ok(content) => {
                 let lines: Vec<&str> = content.lines().collect();
                 let start = lines.len().saturating_sub(max_lines);
-                (size, lines[start..].join("\n"))
+                let newest_first: Vec<&str> = lines[start..].iter().copied().rev().collect();
+                (size, newest_first.join("\n"))
             }
             Err(_) => (0, "(로그 파일이 아직 없습니다)".to_string()),
         }

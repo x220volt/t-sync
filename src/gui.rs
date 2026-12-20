@@ -518,6 +518,42 @@ fn apply_clean_light_theme(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+fn format_ms_human(ms: f64, show_sign: bool) -> String {
+    let sign = if show_sign && ms > 0.0 {
+        "+"
+    } else if ms < 0.0 {
+        "-"
+    } else {
+        ""
+    };
+    let abs_ms = ms.abs();
+    let total_sec = abs_ms / 1000.0;
+    if total_sec < 60.0 {
+        if (total_sec - total_sec.round()).abs() < 0.005 {
+            format!("{sign}{:.1}초", total_sec)
+        } else {
+            format!("{sign}{:.2}초", total_sec)
+        }
+    } else if total_sec < 3600.0 {
+        let mins = (total_sec / 60.0).floor() as u64;
+        let secs = total_sec - (mins as f64 * 60.0);
+        if secs < 0.05 {
+            format!("{sign}{mins}분")
+        } else {
+            format!("{sign}{mins}분 {:.0}초", secs)
+        }
+    } else {
+        let hours = (total_sec / 3600.0).floor() as u64;
+        let rem = total_sec - (hours as f64 * 3600.0);
+        let mins = (rem / 60.0).floor() as u64;
+        if mins == 0 {
+            format!("{sign}{hours}시간")
+        } else {
+            format!("{sign}{hours}시간 {mins}분")
+        }
+    }
+}
+
 fn card_frame() -> egui::Frame {
     egui::Frame::none()
         .fill(BG_CARD)
@@ -1088,7 +1124,13 @@ impl TSyncApp {
                             ui.label("동기화 주기");
                             ui.horizontal(|ui| {
                                 ui.add(egui::TextEdit::singleline(&mut self.edit_interval_str).desired_width(90.0));
-                                ui.label(RichText::new("초 (1 ~ 86400)").color(TEXT_MUTED));
+                                let sec_hint = self
+                                    .edit_interval_str
+                                    .trim()
+                                    .parse::<f64>()
+                                    .map(|s| format!("초 (= {}, 범위 1~86400)", format_ms_human(s * 1000.0, false)))
+                                    .unwrap_or_else(|_| "초 (1 ~ 86400)".to_string());
+                                ui.label(RichText::new(sec_hint).color(TEXT_MUTED));
                             });
                             ui.end_row();
                         });
@@ -1147,7 +1189,13 @@ impl TSyncApp {
                                     egui::TextEdit::singleline(&mut self.edit_manual_offset_str)
                                         .desired_width(90.0),
                                 );
-                                ui.label(RichText::new("ms (윤초 등 고정 오차 보정용)").color(TEXT_MUTED));
+                                let hint = self
+                                    .edit_manual_offset_str
+                                    .trim()
+                                    .parse::<f64>()
+                                    .map(|v| format!("ms (= {}, 윤초 등 고정 오차 보정용)", format_ms_human(v, true)))
+                                    .unwrap_or_else(|_| "ms (윤초 등 고정 오차 보정용)".to_string());
+                                ui.label(RichText::new(hint).color(TEXT_MUTED));
                             });
                             ui.end_row();
                         });
@@ -1193,21 +1241,39 @@ impl TSyncApp {
                             ui.label("최대 허용 오차");
                             ui.horizontal(|ui| {
                                 ui.add(egui::TextEdit::singleline(&mut self.edit_max_offset_str).desired_width(100.0));
-                                ui.label(RichText::new("ms 초과 시 동기화 차단").color(TEXT_MUTED));
+                                let hint = self
+                                    .edit_max_offset_str
+                                    .trim()
+                                    .parse::<f64>()
+                                    .map(|v| format!("ms (= {}) 초과 시 동기화 차단", format_ms_human(v, false)))
+                                    .unwrap_or_else(|_| "ms 초과 시 동기화 차단".to_string());
+                                ui.label(RichText::new(hint).color(TEXT_MUTED));
                             });
                             ui.end_row();
 
                             ui.label("최소 변경 기준 (Deadband)");
                             ui.horizontal(|ui| {
                                 ui.add(egui::TextEdit::singleline(&mut self.edit_min_offset_str).desired_width(100.0));
-                                ui.label(RichText::new("ms 미만은 변경 생략").color(TEXT_MUTED));
+                                let hint = self
+                                    .edit_min_offset_str
+                                    .trim()
+                                    .parse::<f64>()
+                                    .map(|v| format!("ms (= {}) 미만은 변경 생략", format_ms_human(v, false)))
+                                    .unwrap_or_else(|_| "ms 미만은 변경 생략".to_string());
+                                ui.label(RichText::new(hint).color(TEXT_MUTED));
                             });
                             ui.end_row();
 
                             ui.label("최대 허용 RTT");
                             ui.horizontal(|ui| {
                                 ui.add(egui::TextEdit::singleline(&mut self.edit_max_rtt_str).desired_width(100.0));
-                                ui.label(RichText::new("ms 초과 시 샘플 폐기").color(TEXT_MUTED));
+                                let hint = self
+                                    .edit_max_rtt_str
+                                    .trim()
+                                    .parse::<f64>()
+                                    .map(|v| format!("ms (= {}) 초과 시 샘플 폐기", format_ms_human(v, false)))
+                                    .unwrap_or_else(|_| "ms 초과 시 샘플 폐기".to_string());
+                                ui.label(RichText::new(hint).color(TEXT_MUTED));
                             });
                             ui.end_row();
                         });
@@ -1277,9 +1343,12 @@ impl TSyncApp {
 
     fn render_logs(&mut self, ui: &mut egui::Ui) {
         if self.last_log_refresh.elapsed() >= Duration::from_secs(3) {
-            let (sz, txt) = self.logger.read_tail_lines(300);
-            self.log_size_bytes = sz;
-            self.log_text = txt;
+            let cur_size = std::fs::metadata(get_log_path()).map(|m| m.len()).unwrap_or(0);
+            if cur_size != self.log_size_bytes {
+                let (sz, txt) = self.logger.read_tail_lines(300);
+                self.log_size_bytes = sz;
+                self.log_text = txt;
+            }
             self.last_log_refresh = Instant::now();
         }
 
@@ -1309,6 +1378,9 @@ impl TSyncApp {
                     if ui.button("폴더 열기").clicked() {
                         open_folder_in_explorer(&get_app_data_dir());
                     }
+                    if ui.button("전체 복사").clicked() {
+                        ui.ctx().copy_text(self.log_text.clone());
+                    }
                     if ui.button("새로고침").clicked() {
                         let (sz, txt) = self.logger.read_tail_lines(300);
                         self.log_size_bytes = sz;
@@ -1323,16 +1395,15 @@ impl TSyncApp {
 
             let log_area_h = (ui.available_height() - 4.0).max(200.0);
             let log_area_w = ui.available_width();
+            let mut readonly_text = self.log_text.as_str();
             egui::ScrollArea::vertical()
-                .stick_to_bottom(true)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.add(
-                        egui::TextEdit::multiline(&mut self.log_text)
+                        egui::TextEdit::multiline(&mut readonly_text)
                             .font(egui::TextStyle::Monospace)
                             .min_size(Vec2::new(log_area_w, log_area_h))
-                            .desired_width(f32::INFINITY)
-                            .interactive(false),
+                            .desired_width(f32::INFINITY),
                     );
                 });
         });

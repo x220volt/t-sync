@@ -53,19 +53,13 @@ fn now_unix_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-pub fn query_ntp_once(
+pub fn query_ntp_once_addr(
     server: &str,
     port: u16,
+    addr: std::net::SocketAddr,
     version: u8,
     timeout_sec: f64,
 ) -> Result<NtpSample, String> {
-    let target_str = format!("{server}:{port}");
-    let addr = target_str
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS/주소 확인 실패 ({server}): {e}"))?
-        .next()
-        .ok_or_else(|| format!("서버 주소를 확인할 수 없습니다: {server}"))?;
-
     let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
     let sock = UdpSocket::bind(bind_addr).map_err(|e| format!("UDP 소켓 생성 실패: {e}"))?;
     let timeout = Duration::from_secs_f64(timeout_sec.clamp(0.5, 30.0));
@@ -153,12 +147,20 @@ pub fn query_ntp_best(
     timeout_sec: f64,
     samples: usize,
 ) -> Result<NtpSample, String> {
+    // Resolve once so all samples hit the same IP without repeated DNS lookup / pool hopping
+    let target_str = format!("{server}:{port}");
+    let addr = target_str
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS/주소 확인 실패 ({server}): {e}"))?
+        .next()
+        .ok_or_else(|| format!("서버 주소를 확인할 수 없습니다: {server}"))?;
+
     let count = samples.max(1);
     let mut best: Option<NtpSample> = None;
     let mut last_err: Option<String> = None;
 
     for i in 0..count {
-        match query_ntp_once(server, port, version, timeout_sec) {
+        match query_ntp_once_addr(server, port, addr, version, timeout_sec) {
             Ok(sample) => {
                 let replace = match &best {
                     Some(b) => sample.rtt_ms < b.rtt_ms,
@@ -171,7 +173,8 @@ pub fn query_ntp_best(
             Err(e) => last_err = Some(e),
         }
         if i + 1 < count {
-            std::thread::sleep(Duration::from_millis(80));
+            // 250ms spacing avoids burst rate-limiting on embedded GPS NTP servers
+            std::thread::sleep(Duration::from_millis(250));
         }
     }
 
