@@ -15,8 +15,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const TASK_NAME: &str = "T-Sync-Rust_AutoStart";
-const MUTEX_NAME: &str = "Global\\T_Sync_Rust_SingleInstance_Mutex_v1";
+const TASK_NAME: &str = "T-Sync_AutoStart";
+const MUTEX_NAME: &str = "Global\\T_Sync_SingleInstance_Mutex_v1";
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()

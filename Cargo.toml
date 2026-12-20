@@ -2,10 +2,10 @@
 name = "t_sync_rs"
 version = "1.0.1"
 edition = "2021"
-description = "T-Sync Rust Edition: GPS Rollover-aware Windows NTP Tray Client"
+description = "T-Sync: GPS Rollover-aware Windows NTP Tray Client"
 
 [[bin]]
-name = "T-Sync-Rust"
+name = "t-sync"
 path = "src/main.rs"
 
 [dependencies]

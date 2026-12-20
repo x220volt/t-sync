@@ -1,6 +1,6 @@
 @echo off
 setlocal
-echo [T-Sync-Rust] Building release executable...
+echo [T-Sync] Building release executable...
 cd /d "%~dp0"
 cargo build --release
 if %ERRORLEVEL% NEQ 0 (
@@ -8,5 +8,5 @@ if %ERRORLEVEL% NEQ 0 (
     exit /b %ERRORLEVEL%
 )
 echo.
-echo Build succeeded! Output: target\release\T-Sync-Rust.exe
+echo Build succeeded! Output: target\release\t-sync.exe
 endlocal

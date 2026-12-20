@@ -128,7 +128,7 @@ impl TrayController {
         let init_color = if auto_enabled { TrayColor::Ok } else { TrayColor::Off };
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("T-Sync-Rust | 자동 동기화 꺼짐 (수동 모드)")
+            .with_tooltip("T-Sync | 자동 동기화 꺼짐 (수동 모드)")
             .with_icon(make_tray_icon(init_color))
             .build()
             .map_err(|e| format!("트레이 아이콘 생성 실패: {e}"))?;
