@@ -1,6 +1,8 @@
 use crate::config::{get_app_data_dir, get_log_path, SyncConfig, SyncMode, APP_NAME, APP_VERSION};
 use crate::logger::AppLogger;
-use crate::sync_engine::{is_in_blackout_window, run_sync_once, SyncResult, SyncStatus};
+use crate::sync_engine::{
+    is_in_blackout_window, is_in_hourly_blackout, run_sync_once, SyncResult, SyncStatus,
+};
 use crate::tray::{TrayColor, TrayController};
 use crate::win_time::{
     check_w32time_running, find_window_by_title, hide_window, is_admin, is_autostart_registered,
@@ -722,17 +724,34 @@ impl eframe::App for TSyncApp {
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
                     let now = Local::now();
-                    let (s, e) = self
+                    let reason = self
                         .shared
                         .lock()
-                        .map(|st| (st.config.blackout_start_hour, st.config.blackout_end_hour))
-                        .unwrap_or((23, 1));
-                    ui.label(format!(
-                        "현재 시각({})은 동기화 제외 시간대({:02}:00~{:02}:00)입니다.",
-                        now.format("%H:%M"),
-                        s,
-                        e
-                    ));
+                        .map(|st| {
+                            if st.config.blackout_enabled
+                                && is_in_blackout_window(
+                                    now.hour(),
+                                    st.config.blackout_start_hour,
+                                    st.config.blackout_end_hour,
+                                )
+                            {
+                                format!(
+                                    "현재 시각({})은 자정 제외 시간대({:02}:00~{:02}:00)입니다.",
+                                    now.format("%H:%M"),
+                                    st.config.blackout_start_hour,
+                                    st.config.blackout_end_hour
+                                )
+                            } else {
+                                format!(
+                                    "현재 시각({})은 정시 전후 제외 구간(정시 전 {}분 ~ 정시 후 {}분)입니다.",
+                                    now.format("%H:%M"),
+                                    st.config.hourly_blackout_before_min,
+                                    st.config.hourly_blackout_after_min
+                                )
+                            }
+                        })
+                        .unwrap_or_else(|_| "현재 제외 시간대입니다.".to_string());
+                    ui.label(reason);
                     ui.label("무시하고 지금 강제 동기화를 진행할까요?");
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -971,13 +990,19 @@ impl TSyncApp {
                     .clicked()
                 {
                     let now = Local::now();
-                    if cfg.blackout_enabled
+                    let in_daily = cfg.blackout_enabled
                         && is_in_blackout_window(
                             now.hour(),
                             cfg.blackout_start_hour,
                             cfg.blackout_end_hour,
-                        )
-                    {
+                        );
+                    let in_hourly = cfg.hourly_blackout_enabled
+                        && is_in_hourly_blackout(
+                            now.minute(),
+                            cfg.hourly_blackout_before_min,
+                            cfg.hourly_blackout_after_min,
+                        );
+                    if in_daily || in_hourly {
                         self.show_blackout_confirm = true;
                     } else {
                         self.trigger_sync(ctx, false, false);
@@ -1203,12 +1228,12 @@ impl TSyncApp {
 
                 ui.add_space(8.0);
 
-                // 3. Blackout Window
+                // 3. Blackout Windows (Daily Midnight + Top-of-Hour)
                 full_width_card(ui, |ui| {
-                    ui.label(RichText::new("3. 자정 버그 회피 (제외 시간대, 로컬 시각 기준)").size(14.0).strong());
+                    ui.label(RichText::new("3. 동기화 제외 시간대 설정 (로컬 시각 기준)").size(14.0).strong());
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.edit_cfg.blackout_enabled, "제외 시간대 사용");
+                        ui.checkbox(&mut self.edit_cfg.blackout_enabled, "자정 회피 시간대 사용");
                         ui.add_space(16.0);
                         ui.add_enabled_ui(self.edit_cfg.blackout_enabled, |ui| {
                             ui.label("시작:");
@@ -1223,6 +1248,36 @@ impl TSyncApp {
                                     .range(0..=23)
                                     .suffix(" 시"),
                             );
+                        });
+                    });
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut self.edit_cfg.hourly_blackout_enabled, "정시 전후 제외 사용");
+                        ui.add_space(28.0);
+                        ui.add_enabled_ui(self.edit_cfg.hourly_blackout_enabled, |ui| {
+                            ui.label("정시 전:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.edit_cfg.hourly_blackout_before_min)
+                                    .range(0..=29)
+                                    .suffix(" 분"),
+                            );
+                            ui.label("~ 정시 후:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.edit_cfg.hourly_blackout_after_min)
+                                    .range(0..=29)
+                                    .suffix(" 분"),
+                            );
+
+                            let b = self.edit_cfg.hourly_blackout_before_min;
+                            let a = self.edit_cfg.hourly_blackout_after_min;
+                            let preview = match (b > 0, a > 0) {
+                                (true, true) => format!("(매시 :{:02} ~ :{:02} 제외)", 60 - b, a - 1),
+                                (true, false) => format!("(매시 :{:02} ~ :59 제외)", 60 - b),
+                                (false, true) => format!("(매시 :00 ~ :{:02} 제외)", a - 1),
+                                (false, false) => "(제외 없음)".to_string(),
+                            };
+                            ui.label(RichText::new(preview).color(TEXT_MUTED));
                         });
                     });
                 });

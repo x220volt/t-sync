@@ -50,10 +50,13 @@ pub struct SyncConfig {
     pub rollover_weeks: i32,
     pub manual_offset_ms: f64,
 
-    // Midnight Blackout Window (Local Time)
+    // Midnight & Hourly Blackout Windows (Local Time)
     pub blackout_enabled: bool,
     pub blackout_start_hour: u32,
     pub blackout_end_hour: u32,
+    pub hourly_blackout_enabled: bool,
+    pub hourly_blackout_before_min: u32,
+    pub hourly_blackout_after_min: u32,
 
     // Safety Guards
     pub max_offset_ms: f64,
@@ -85,6 +88,9 @@ impl Default for SyncConfig {
             blackout_enabled: true,
             blackout_start_hour: 23,
             blackout_end_hour: 1,
+            hourly_blackout_enabled: false,
+            hourly_blackout_before_min: 10,
+            hourly_blackout_after_min: 10,
             max_offset_ms: 600_000.0,
             min_offset_ms: 20.0,
             max_rtt_ms: 1000.0,
@@ -133,6 +139,8 @@ impl SyncConfig {
         self.manual_offset_ms = self.manual_offset_ms.clamp(-3_600_000.0, 3_600_000.0);
         self.blackout_start_hour %= 24;
         self.blackout_end_hour %= 24;
+        self.hourly_blackout_before_min = self.hourly_blackout_before_min.min(29);
+        self.hourly_blackout_after_min = self.hourly_blackout_after_min.min(29);
         self.max_offset_ms = self.max_offset_ms.clamp(100.0, 86_400_000.0);
         self.min_offset_ms = self.min_offset_ms.clamp(0.0, 60_000.0);
         self.max_rtt_ms = self.max_rtt_ms.clamp(10.0, 30_000.0);

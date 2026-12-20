@@ -68,6 +68,13 @@ pub fn is_in_blackout_window(hour: u32, start_hour: u32, end_hour: u32) -> bool 
     }
 }
 
+pub fn is_in_hourly_blackout(minute: u32, before_min: u32, after_min: u32) -> bool {
+    let m = minute % 60;
+    let in_after = after_min > 0 && m < after_min.min(29);
+    let in_before = before_min > 0 && m >= 60u32.saturating_sub(before_min.min(29));
+    in_before || in_after
+}
+
 pub fn normalize_time_of_day_offset_sec(offset_sec: f64) -> f64 {
     ((offset_sec + HALF_DAY_SECONDS).rem_euclid(SECONDS_PER_DAY)) - HALF_DAY_SECONDS
 }
@@ -135,12 +142,46 @@ where
 {
     let dry_run = force_dry_run || config.dry_run;
 
-    // 1. Blackout check
-    if config.blackout_enabled && !ignore_blackout && !force_dry_run {
-        if is_in_blackout_window(now_local.hour(), config.blackout_start_hour, config.blackout_end_hour) {
+    // 1. Blackout checks (daily midnight window & top-of-hour window)
+    if !ignore_blackout && !force_dry_run {
+        if config.blackout_enabled
+            && is_in_blackout_window(now_local.hour(), config.blackout_start_hour, config.blackout_end_hour)
+        {
             let msg = format!(
                 "제외 시간대({:02}:00~{:02}:00)이므로 동기화를 건너뜁니다.",
                 config.blackout_start_hour, config.blackout_end_hour
+            );
+            if let Some(log) = logger {
+                log.info(&format!("[SKIPPED_BLACKOUT] {msg}"));
+            }
+            return SyncResult {
+                timestamp_local: now_local,
+                status: SyncStatus::SkippedBlackout,
+                message: msg,
+                mode: config.sync_mode,
+                raw_server_utc: None,
+                corrected_server_utc: None,
+                effective_offset_ms: None,
+                raw_offset_ms: None,
+                rtt_ms: None,
+                stratum: None,
+                leap_indicator: None,
+                applied: false,
+            };
+        }
+
+        if config.hourly_blackout_enabled
+            && is_in_hourly_blackout(
+                now_local.minute(),
+                config.hourly_blackout_before_min,
+                config.hourly_blackout_after_min,
+            )
+        {
+            let msg = format!(
+                "정시 전후 제외 구간(정시 전 {}분 ~ 정시 후 {}분, 현재 {:02}분)이므로 동기화를 건너뜁니다.",
+                config.hourly_blackout_before_min,
+                config.hourly_blackout_after_min,
+                now_local.minute()
             );
             if let Some(log) = logger {
                 log.info(&format!("[SKIPPED_BLACKOUT] {msg}"));
@@ -339,6 +380,41 @@ mod tests {
         assert!(is_in_blackout_window(0, 23, 1));
         assert!(!is_in_blackout_window(1, 23, 1));
         assert!(!is_in_blackout_window(22, 23, 1));
+    }
+
+    #[test]
+    fn test_hourly_blackout_before_and_after() {
+        // 10 min before (:50..:59) and 10 min after (:00..:09)
+        assert!(!is_in_hourly_blackout(49, 10, 10));
+        assert!(is_in_hourly_blackout(50, 10, 10));
+        assert!(is_in_hourly_blackout(59, 10, 10));
+        assert!(is_in_hourly_blackout(0, 10, 10));
+        assert!(is_in_hourly_blackout(9, 10, 10));
+        assert!(!is_in_hourly_blackout(10, 10, 10));
+        assert!(!is_in_hourly_blackout(30, 10, 10));
+        // Only before or only after
+        assert!(is_in_hourly_blackout(55, 5, 0));
+        assert!(!is_in_hourly_blackout(0, 5, 0));
+        assert!(is_in_hourly_blackout(4, 0, 5));
+        assert!(!is_in_hourly_blackout(59, 0, 5));
+    }
+
+    #[test]
+    fn test_skips_in_hourly_blackout() {
+        let cfg = SyncConfig {
+            blackout_enabled: false,
+            hourly_blackout_enabled: true,
+            hourly_blackout_before_min: 10,
+            hourly_blackout_after_min: 10,
+            ..Default::default()
+        };
+        let now_before = Local.with_ymd_and_hms(2026, 12, 20, 14, 52, 0).unwrap();
+        let res1 = run_sync_with_hooks(&cfg, false, false, now_before, |_| panic!("must not query"), |_| Ok(()), None);
+        assert_eq!(res1.status, SyncStatus::SkippedBlackout);
+
+        let now_after = Local.with_ymd_and_hms(2026, 12, 20, 15, 5, 0).unwrap();
+        let res2 = run_sync_with_hooks(&cfg, false, false, now_after, |_| panic!("must not query"), |_| Ok(()), None);
+        assert_eq!(res2.status, SyncStatus::SkippedBlackout);
     }
 
     #[test]
