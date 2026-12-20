@@ -1,0 +1,438 @@
+use crate::config::{SyncConfig, SyncMode};
+use crate::logger::AppLogger;
+use crate::ntp_client::{query_ntp_best, NtpSample};
+use crate::win_time::set_windows_utc_time;
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, Timelike, Utc};
+
+pub const SECONDS_PER_DAY: f64 = 86_400.0;
+pub const HALF_DAY_SECONDS: f64 = 43_200.0;
+pub const SECONDS_PER_WEEK: i64 = 7 * 86_400;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncStatus {
+    Synced,
+    DryRun,
+    SkippedBlackout,
+    SkippedDeadband,
+    BlockedThreshold,
+    BlockedRtt,
+    BlockedFlags,
+    BlockedYear,
+    Error,
+}
+
+impl SyncStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SyncStatus::Synced => "SYNCED",
+            SyncStatus::DryRun => "DRY_RUN",
+            SyncStatus::SkippedBlackout => "SKIPPED_BLACKOUT",
+            SyncStatus::SkippedDeadband => "SKIPPED_DEADBAND",
+            SyncStatus::BlockedThreshold => "BLOCKED_THRESHOLD",
+            SyncStatus::BlockedRtt => "BLOCKED_RTT",
+            SyncStatus::BlockedFlags => "BLOCKED_FLAGS",
+            SyncStatus::BlockedYear => "BLOCKED_YEAR",
+            SyncStatus::Error => "ERROR",
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct SyncResult {
+    pub timestamp_local: DateTime<Local>,
+    pub status: SyncStatus,
+    pub message: String,
+    pub mode: SyncMode,
+    pub raw_server_utc: Option<DateTime<Utc>>,
+    pub corrected_server_utc: Option<DateTime<Utc>>,
+    pub effective_offset_ms: Option<f64>,
+    pub raw_offset_ms: Option<f64>,
+    pub rtt_ms: Option<f64>,
+    pub stratum: Option<u8>,
+    pub leap_indicator: Option<u8>,
+    pub applied: bool,
+}
+
+pub fn is_in_blackout_window(hour: u32, start_hour: u32, end_hour: u32) -> bool {
+    let h = hour % 24;
+    let s = start_hour % 24;
+    let e = end_hour % 24;
+    if s == e {
+        return false;
+    }
+    if s < e {
+        h >= s && h < e
+    } else {
+        h >= s || h < e
+    }
+}
+
+pub fn normalize_time_of_day_offset_sec(offset_sec: f64) -> f64 {
+    ((offset_sec + HALF_DAY_SECONDS).rem_euclid(SECONDS_PER_DAY)) - HALF_DAY_SECONDS
+}
+
+pub fn compute_sync_plan(sample: &NtpSample, config: &SyncConfig) -> (DateTime<Utc>, DateTime<Utc>, f64) {
+    let local_utc = sample.local_utc_at_t4();
+    let raw_server_utc = sample.server_utc_at_t4();
+    let manual_ms = config.manual_offset_ms;
+
+    match config.sync_mode {
+        SyncMode::Normal => {
+            let add_us = (manual_ms * 1000.0).round() as i64;
+            let corrected_utc = raw_server_utc + ChronoDuration::microseconds(add_us);
+            let diff_ns = (corrected_utc - local_utc).num_nanoseconds().unwrap_or(0);
+            let eff_offset_ms = (diff_ns as f64) / 1_000_000.0;
+            (corrected_utc, corrected_utc, eff_offset_ms)
+        }
+        SyncMode::RolloverFull => {
+            let rollover_ms = i64::from(config.rollover_weeks) * SECONDS_PER_WEEK * 1000;
+            let total_add_ms = rollover_ms + (manual_ms.round() as i64);
+            let corrected_utc = raw_server_utc + ChronoDuration::milliseconds(total_add_ms);
+            let diff_ns = (corrected_utc - local_utc).num_nanoseconds().unwrap_or(0);
+            let eff_offset_ms = (diff_ns as f64) / 1_000_000.0;
+            (corrected_utc, corrected_utc, eff_offset_ms)
+        }
+        SyncMode::TimeOnly => {
+            let raw_offset_sec = (sample.raw_offset_ms + manual_ms) / 1000.0;
+            let eff_offset_sec = normalize_time_of_day_offset_sec(raw_offset_sec);
+            let eff_offset_ms = eff_offset_sec * 1000.0;
+            let target_utc = local_utc + ChronoDuration::microseconds((eff_offset_ms * 1000.0).round() as i64);
+            (target_utc, target_utc, eff_offset_ms)
+        }
+    }
+}
+
+pub fn run_sync_once(
+    config: &SyncConfig,
+    force_dry_run: bool,
+    ignore_blackout: bool,
+    logger: Option<&AppLogger>,
+) -> SyncResult {
+    run_sync_with_hooks(
+        config,
+        force_dry_run,
+        ignore_blackout,
+        Local::now(),
+        |cfg| query_ntp_best(&cfg.ntp_server, cfg.ntp_port, cfg.ntp_version, cfg.timeout_sec, cfg.sample_count),
+        set_windows_utc_time,
+        logger,
+    )
+}
+
+pub fn run_sync_with_hooks<Q, S>(
+    config: &SyncConfig,
+    force_dry_run: bool,
+    ignore_blackout: bool,
+    now_local: DateTime<Local>,
+    query_fn: Q,
+    set_time_fn: S,
+    logger: Option<&AppLogger>,
+) -> SyncResult
+where
+    Q: FnOnce(&SyncConfig) -> Result<NtpSample, String>,
+    S: FnOnce(DateTime<Utc>) -> Result<(), String>,
+{
+    let dry_run = force_dry_run || config.dry_run;
+
+    // 1. Blackout check
+    if config.blackout_enabled && !ignore_blackout && !force_dry_run {
+        if is_in_blackout_window(now_local.hour(), config.blackout_start_hour, config.blackout_end_hour) {
+            let msg = format!(
+                "제외 시간대({:02}:00~{:02}:00)이므로 동기화를 건너뜁니다.",
+                config.blackout_start_hour, config.blackout_end_hour
+            );
+            if let Some(log) = logger {
+                log.info(&format!("[SKIPPED_BLACKOUT] {msg}"));
+            }
+            return SyncResult {
+                timestamp_local: now_local,
+                status: SyncStatus::SkippedBlackout,
+                message: msg,
+                mode: config.sync_mode,
+                raw_server_utc: None,
+                corrected_server_utc: None,
+                effective_offset_ms: None,
+                raw_offset_ms: None,
+                rtt_ms: None,
+                stratum: None,
+                leap_indicator: None,
+                applied: false,
+            };
+        }
+    }
+
+    // 2. Query NTP
+    let sample = match query_fn(config) {
+        Ok(s) => s,
+        Err(err) => {
+            if let Some(log) = logger {
+                log.error(&format!("[ERROR] {err}"));
+            }
+            return SyncResult {
+                timestamp_local: now_local,
+                status: SyncStatus::Error,
+                message: err,
+                mode: config.sync_mode,
+                raw_server_utc: None,
+                corrected_server_utc: None,
+                effective_offset_ms: None,
+                raw_offset_ms: None,
+                rtt_ms: None,
+                stratum: None,
+                leap_indicator: None,
+                applied: false,
+            };
+        }
+    };
+
+    let raw_server_utc = sample.server_utc_at_t4();
+    let (corrected_utc, target_utc, eff_offset_ms) = compute_sync_plan(&sample, config);
+
+    let make_res = |status: SyncStatus, message: String, applied: bool| SyncResult {
+        timestamp_local: now_local,
+        status,
+        message,
+        mode: config.sync_mode,
+        raw_server_utc: Some(raw_server_utc),
+        corrected_server_utc: Some(corrected_utc),
+        effective_offset_ms: Some(eff_offset_ms),
+        raw_offset_ms: Some(sample.raw_offset_ms),
+        rtt_ms: Some(sample.rtt_ms),
+        stratum: Some(sample.stratum),
+        leap_indicator: Some(sample.leap_indicator),
+        applied,
+    };
+
+    // 3. NTP flags guard
+    if !config.ignore_unsync_flags && (sample.leap_indicator == 3 || sample.stratum == 0 || sample.stratum == 16) {
+        let msg = format!(
+            "NTP 서버 비정상 플래그 감지 (Stratum={}, LI={}) - 동기화 차단",
+            sample.stratum, sample.leap_indicator
+        );
+        if let Some(log) = logger {
+            log.warn(&format!("[BLOCKED_FLAGS] {msg}"));
+        }
+        return make_res(SyncStatus::BlockedFlags, msg, false);
+    }
+
+    // 4. RTT guard
+    if sample.rtt_ms > config.max_rtt_ms {
+        let msg = format!(
+            "네트워크 지연(RTT) 초과: {:.1} ms > {:.1} ms - 동기화 차단",
+            sample.rtt_ms, config.max_rtt_ms
+        );
+        if let Some(log) = logger {
+            log.warn(&format!("[BLOCKED_RTT] {msg}"));
+        }
+        return make_res(SyncStatus::BlockedRtt, msg, false);
+    }
+
+    // 5. Year sanity guard (normal & rollover modes)
+    if matches!(config.sync_mode, SyncMode::Normal | SyncMode::RolloverFull)
+        && !(2020..=2099).contains(&target_utc.year())
+    {
+        let msg = format!(
+            "적용 대상 연도({}년)가 정상 범위(2020~2099)를 벗어났습니다. 동기화 모드 또는 롤오버 주차 설정을 확인하세요.",
+            target_utc.year()
+        );
+        if let Some(log) = logger {
+            log.warn(&format!("[BLOCKED_YEAR] {msg}"));
+        }
+        return make_res(SyncStatus::BlockedYear, msg, false);
+    }
+
+    // 6. Max offset threshold guard
+    if eff_offset_ms.abs() > config.max_offset_ms {
+        let msg = format!(
+            "안전장치 차단: 시간 오차({:+.1} ms)가 최대 허용치(±{:.0} ms)를 초과했습니다.",
+            eff_offset_ms, config.max_offset_ms
+        );
+        if let Some(log) = logger {
+            log.warn(&format!("[BLOCKED_THRESHOLD] {msg}"));
+        }
+        return make_res(SyncStatus::BlockedThreshold, msg, false);
+    }
+
+    // 7. Dry-run
+    if dry_run {
+        let msg = format!(
+            "측정 완료 (Dry-Run): 오차 {:+.2} ms, RTT {:.2} ms",
+            eff_offset_ms, sample.rtt_ms
+        );
+        if let Some(log) = logger {
+            log.info(&format!(
+                "[DRY_RUN] mode={:?} offset={:+.2}ms rtt={:.2}ms",
+                config.sync_mode, eff_offset_ms, sample.rtt_ms
+            ));
+        }
+        return make_res(SyncStatus::DryRun, msg, false);
+    }
+
+    // 8. Deadband
+    if eff_offset_ms.abs() < config.min_offset_ms {
+        let msg = format!(
+            "오차({:+.2} ms)가 최소 기준(±{:.0} ms) 이내 - 변경 생략",
+            eff_offset_ms, config.min_offset_ms
+        );
+        if let Some(log) = logger {
+            log.info(&format!(
+                "[SKIPPED_DEADBAND] mode={:?} offset={:+.2}ms rtt={:.2}ms",
+                config.sync_mode, eff_offset_ms, sample.rtt_ms
+            ));
+        }
+        return make_res(SyncStatus::SkippedDeadband, msg, false);
+    }
+
+    // 9. Apply Windows time
+    let apply_target_utc = Utc::now() + ChronoDuration::microseconds((eff_offset_ms * 1000.0).round() as i64);
+    if let Err(err) = set_time_fn(apply_target_utc) {
+        if let Some(log) = logger {
+            log.error(&format!("[ERROR] {err}"));
+        }
+        return make_res(SyncStatus::Error, err, false);
+    }
+
+    let msg = format!(
+        "동기화 완료 [{}]: 오차 {:+.2} ms 보정 (RTT {:.2} ms)",
+        config.sync_mode.label_ko(),
+        eff_offset_ms,
+        sample.rtt_ms
+    );
+    if let Some(log) = logger {
+        log.info(&format!(
+            "[SYNCED] mode={:?} offset={:+.2}ms rtt={:.2}ms raw_server={} applied_utc={}",
+            config.sync_mode,
+            eff_offset_ms,
+            sample.rtt_ms,
+            raw_server_utc.format("%Y-%m-%d %H:%M:%S%.3f"),
+            apply_target_utc.format("%Y-%m-%d %H:%M:%S%.3f"),
+        ));
+    }
+    make_res(SyncStatus::Synced, msg, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    fn make_sample(local_utc: DateTime<Utc>, server_utc: DateTime<Utc>, rtt_ms: f64) -> NtpSample {
+        let t4 = local_utc.timestamp() as f64 + (local_utc.timestamp_subsec_nanos() as f64 / 1e9);
+        let raw_offset_ms = (server_utc - local_utc).num_microseconds().unwrap() as f64 / 1000.0;
+        NtpSample {
+            server: "192.168.0.10".to_string(),
+            port: 123,
+            stratum: 1,
+            leap_indicator: 0,
+            version: 3,
+            mode: 4,
+            t4_unix: t4,
+            rtt_ms,
+            raw_offset_ms,
+        }
+    }
+
+    #[test]
+    fn test_blackout_spans_midnight() {
+        assert!(is_in_blackout_window(23, 23, 1));
+        assert!(is_in_blackout_window(0, 23, 1));
+        assert!(!is_in_blackout_window(1, 23, 1));
+        assert!(!is_in_blackout_window(22, 23, 1));
+    }
+
+    #[test]
+    fn test_time_only_ignores_rolled_over_date() {
+        let local_utc = Utc.with_ymd_and_hms(2026, 12, 20, 6, 30, 0).unwrap();
+        let server_utc = local_utc - ChronoDuration::seconds(1024 * SECONDS_PER_WEEK) + ChronoDuration::milliseconds(350);
+        let sample = make_sample(local_utc, server_utc, 10.0);
+        let cfg = SyncConfig { sync_mode: SyncMode::TimeOnly, ..Default::default() };
+        let (_, target_utc, eff_ms) = compute_sync_plan(&sample, &cfg);
+        assert!((eff_ms - 350.0).abs() < 1.0);
+        assert_eq!(target_utc.year(), 2026);
+    }
+
+    #[test]
+    fn test_midnight_wrap_normalization() {
+        assert!((normalize_time_of_day_offset_sec(-86397.0) - 3.0).abs() < 0.01);
+        assert!((normalize_time_of_day_offset_sec(86397.0) + 3.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn test_rollover_full_restores_date_and_leap_offset() {
+        let local_utc = Utc.with_ymd_and_hms(2026, 12, 20, 6, 30, 0).unwrap();
+        let server_utc = local_utc - ChronoDuration::seconds(1024 * SECONDS_PER_WEEK) - ChronoDuration::milliseconds(1500);
+        let sample = make_sample(local_utc, server_utc, 10.0);
+        let cfg = SyncConfig {
+            sync_mode: SyncMode::RolloverFull,
+            rollover_weeks: 1024,
+            manual_offset_ms: 2000.0,
+            ..Default::default()
+        };
+        let (_, target_utc, eff_ms) = compute_sync_plan(&sample, &cfg);
+        assert!((eff_ms - 500.0).abs() < 1.0);
+        assert_eq!(target_utc.year(), 2026);
+    }
+
+    #[test]
+    fn test_blocks_huge_offset() {
+        let local_utc = Utc.with_ymd_and_hms(2026, 12, 20, 6, 30, 0).unwrap();
+        let server_utc = local_utc + ChronoDuration::hours(2);
+        let sample = make_sample(local_utc, server_utc, 10.0);
+        let cfg = SyncConfig { max_offset_ms: 600_000.0, ..Default::default() };
+        let now_local = Local.with_ymd_and_hms(2026, 12, 20, 15, 30, 0).unwrap();
+        let res = run_sync_with_hooks(&cfg, false, false, now_local, |_| Ok(sample), |_| Ok(()), None);
+        assert_eq!(res.status, SyncStatus::BlockedThreshold);
+        assert!(!res.applied);
+    }
+
+    #[test]
+    fn test_skips_in_blackout() {
+        let cfg = SyncConfig { blackout_enabled: true, blackout_start_hour: 23, blackout_end_hour: 1, ..Default::default() };
+        let now_local = Local.with_ymd_and_hms(2026, 12, 20, 23, 15, 0).unwrap();
+        let res = run_sync_with_hooks(&cfg, false, false, now_local, |_| panic!("must not query"), |_| Ok(()), None);
+        assert_eq!(res.status, SyncStatus::SkippedBlackout);
+    }
+
+    #[test]
+    fn test_deadband_skips_tiny_offset() {
+        let local_utc = Utc.with_ymd_and_hms(2026, 12, 20, 6, 30, 0).unwrap();
+        let server_utc = local_utc + ChronoDuration::milliseconds(5);
+        let sample = make_sample(local_utc, server_utc, 10.0);
+        let cfg = SyncConfig { min_offset_ms: 20.0, ..Default::default() };
+        let now_local = Local.with_ymd_and_hms(2026, 12, 20, 15, 30, 0).unwrap();
+        let res = run_sync_with_hooks(&cfg, false, false, now_local, |_| Ok(sample), |_| Ok(()), None);
+        assert_eq!(res.status, SyncStatus::SkippedDeadband);
+        assert!(!res.applied);
+    }
+
+    #[test]
+    fn test_normal_mode_syncs_full_date_and_time() {
+        let local_utc = Utc.with_ymd_and_hms(2026, 12, 20, 6, 30, 0).unwrap();
+        let server_utc = local_utc + ChronoDuration::milliseconds(250);
+        let sample = make_sample(local_utc, server_utc, 8.0);
+        let cfg = SyncConfig { sync_mode: SyncMode::Normal, ..Default::default() };
+        let (_, target_utc, eff_ms) = compute_sync_plan(&sample, &cfg);
+        assert!((eff_ms - 250.0).abs() < 1.0);
+        assert_eq!(target_utc.year(), 2026);
+    }
+
+    #[test]
+    fn test_applies_valid_offset() {
+        let local_utc = Utc.with_ymd_and_hms(2026, 12, 20, 6, 30, 0).unwrap();
+        let server_utc = local_utc - ChronoDuration::seconds(1024 * SECONDS_PER_WEEK) + ChronoDuration::milliseconds(420);
+        let sample = make_sample(local_utc, server_utc, 10.0);
+        let cfg = SyncConfig {
+            sync_mode: SyncMode::TimeOnly,
+            min_offset_ms: 20.0,
+            max_offset_ms: 600_000.0,
+            ..Default::default()
+        };
+        let now_local = Local.with_ymd_and_hms(2026, 12, 20, 15, 30, 0).unwrap();
+        let mut applied_count = 0;
+        let res = run_sync_with_hooks(&cfg, false, false, now_local, |_| Ok(sample), |_| { applied_count += 1; Ok(()) }, None);
+        assert_eq!(res.status, SyncStatus::Synced);
+        assert!(res.applied);
+        assert_eq!(applied_count, 1);
+    }
+}

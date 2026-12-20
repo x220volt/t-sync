@@ -1,0 +1,169 @@
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const APP_NAME: &str = "T-Sync-Rust";
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    Normal,
+    TimeOnly,
+    RolloverFull,
+}
+
+impl SyncMode {
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            SyncMode::Normal => "표준 모드(날짜+시간)",
+            SyncMode::TimeOnly => "시간만 싱크",
+            SyncMode::RolloverFull => "롤오버 보정(날짜+시간)",
+        }
+    }
+
+    pub fn short_ko(self) -> &'static str {
+        match self {
+            SyncMode::Normal => "표준(전체)",
+            SyncMode::TimeOnly => "시간만",
+            SyncMode::RolloverFull => "롤오버(전체)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncConfig {
+    // NTP Server
+    pub ntp_server: String,
+    pub ntp_port: u16,
+    pub ntp_version: u8,
+    pub timeout_sec: f64,
+    pub sample_count: usize,
+
+    // Sync Schedule
+    pub sync_interval_sec: u32,
+    pub auto_sync_enabled: bool,
+
+    // Sync Mode & GPS Rollover
+    pub sync_mode: SyncMode,
+    pub rollover_weeks: i32,
+    pub manual_offset_ms: f64,
+
+    // Midnight Blackout Window (Local Time)
+    pub blackout_enabled: bool,
+    pub blackout_start_hour: u32,
+    pub blackout_end_hour: u32,
+
+    // Safety Guards
+    pub max_offset_ms: f64,
+    pub min_offset_ms: f64,
+    pub max_rtt_ms: f64,
+    pub ignore_unsync_flags: bool,
+    pub dry_run: bool,
+
+    // UI & Logging
+    pub start_minimized: bool,
+    pub show_notifications: bool,
+    pub log_max_mb: u32,
+    pub log_backup_count: u32,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            ntp_server: "pool.ntp.org".to_string(),
+            ntp_port: 123,
+            ntp_version: 3,
+            timeout_sec: 3.0,
+            sample_count: 3,
+            sync_interval_sec: 300,
+            auto_sync_enabled: false, // Off by default for safety
+            sync_mode: SyncMode::Normal,
+            rollover_weeks: 1024,
+            manual_offset_ms: 0.0,
+            blackout_enabled: true,
+            blackout_start_hour: 23,
+            blackout_end_hour: 1,
+            max_offset_ms: 600_000.0,
+            min_offset_ms: 20.0,
+            max_rtt_ms: 1000.0,
+            ignore_unsync_flags: true,
+            dry_run: false,
+            // UI & Logging
+            start_minimized: false,
+            show_notifications: true,
+            log_max_mb: 2,
+            log_backup_count: 3,
+        }
+    }
+}
+
+pub fn get_app_data_dir() -> PathBuf {
+    let base = std::env::var("APPDATA")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    let dir = PathBuf::from(base).join(APP_NAME);
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+pub fn get_config_path() -> PathBuf {
+    get_app_data_dir().join("config.json")
+}
+
+pub fn get_log_path() -> PathBuf {
+    get_app_data_dir().join("t_sync.log")
+}
+
+impl SyncConfig {
+    pub fn validate(&mut self) {
+        self.ntp_server = self.ntp_server.trim().to_string();
+        if self.ntp_server.is_empty() {
+            self.ntp_server = "pool.ntp.org".to_string();
+        }
+        if self.ntp_port == 0 {
+            self.ntp_port = 123;
+        }
+        self.ntp_version = if self.ntp_version >= 4 { 4 } else { 3 };
+        self.timeout_sec = self.timeout_sec.clamp(0.5, 30.0);
+        self.sample_count = self.sample_count.clamp(1, 7);
+        self.sync_interval_sec = self.sync_interval_sec.clamp(1, 86400);
+        self.rollover_weeks = self.rollover_weeks.clamp(-4096, 4096);
+        self.manual_offset_ms = self.manual_offset_ms.clamp(-3_600_000.0, 3_600_000.0);
+        self.blackout_start_hour %= 24;
+        self.blackout_end_hour %= 24;
+        self.max_offset_ms = self.max_offset_ms.clamp(100.0, 86_400_000.0);
+        self.min_offset_ms = self.min_offset_ms.clamp(0.0, 60_000.0);
+        self.max_rtt_ms = self.max_rtt_ms.clamp(10.0, 30_000.0);
+        self.log_max_mb = self.log_max_mb.clamp(1, 100);
+        self.log_backup_count = self.log_backup_count.clamp(0, 20);
+    }
+
+    pub fn load() -> Self {
+        Self::load_from(&get_config_path())
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        match fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str::<Self>(&text) {
+                Ok(mut cfg) => {
+                    cfg.validate();
+                    cfg
+                }
+                Err(_) => Self::default(),
+            },
+            Err(_) => Self::default(),
+        }
+    }
+
+    pub fn save(&mut self) -> Result<(), String> {
+        self.validate();
+        let path = get_config_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("설정 폴더 생성 실패: {e}"))?;
+        }
+        let json = serde_json::to_string_pretty(self).map_err(|e| format!("JSON 직렬화 실패: {e}"))?;
+        fs::write(&path, json).map_err(|e| format!("설정 저장 실패: {e}"))
+    }
+}
