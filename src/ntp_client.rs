@@ -53,20 +53,38 @@ fn now_unix_secs() -> f64 {
         .unwrap_or(0.0)
 }
 
-pub fn query_ntp_once_addr(
+fn is_network_down_error(err: &std::io::Error) -> bool {
+    // Windows Winsock error codes: WSAENETDOWN(10050), WSAENETUNREACH(10051), WSAEHOSTUNREACH(10065)
+    matches!(err.raw_os_error(), Some(10050 | 10051 | 10065))
+}
+
+#[derive(Debug)]
+struct SampleQueryErr {
+    message: String,
+    network_down: bool,
+}
+
+fn query_ntp_once_addr_inner(
     server: &str,
     port: u16,
     addr: std::net::SocketAddr,
     version: u8,
     timeout_sec: f64,
-) -> Result<NtpSample, String> {
+) -> Result<NtpSample, SampleQueryErr> {
     let bind_addr = if addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
-    let sock = UdpSocket::bind(bind_addr).map_err(|e| format!("UDP 소켓 생성 실패: {e}"))?;
+    let sock = UdpSocket::bind(bind_addr).map_err(|e| SampleQueryErr {
+        network_down: is_network_down_error(&e),
+        message: format!("UDP 소켓 생성 실패: {e}"),
+    })?;
     let timeout = Duration::from_secs_f64(timeout_sec.clamp(0.5, 30.0));
-    sock.set_read_timeout(Some(timeout))
-        .map_err(|e| format!("소켓 타임아웃 설정 실패: {e}"))?;
-    sock.set_write_timeout(Some(timeout))
-        .map_err(|e| format!("소켓 타임아웃 설정 실패: {e}"))?;
+    sock.set_read_timeout(Some(timeout)).map_err(|e| SampleQueryErr {
+        network_down: false,
+        message: format!("소켓 타임아웃 설정 실패: {e}"),
+    })?;
+    sock.set_write_timeout(Some(timeout)).map_err(|e| SampleQueryErr {
+        network_down: false,
+        message: format!("소켓 타임아웃 설정 실패: {e}"),
+    })?;
 
     let mut packet = [0u8; NTP_PACKET_SIZE];
     packet[0] = ((version & 0x07) << 3) | 3; // LI=0, VN=version, Mode=3 (Client)
@@ -77,22 +95,31 @@ pub fn query_ntp_once_addr(
     packet[40..44].copy_from_slice(&tx_sec.to_be_bytes());
     packet[44..48].copy_from_slice(&tx_frac.to_be_bytes());
 
-    sock.send_to(&packet, addr)
-        .map_err(|e| format!("NTP 전송 실패 ({server}:{port}): {e}"))?;
+    sock.send_to(&packet, addr).map_err(|e| SampleQueryErr {
+        network_down: is_network_down_error(&e),
+        message: format!("NTP 전송 실패 ({server}:{port}): {e}"),
+    })?;
 
     let mut buf = [0u8; 1024];
     let (n, _) = sock.recv_from(&mut buf).map_err(|e| {
-        if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock {
+        let msg = if e.kind() == std::io::ErrorKind::TimedOut || e.kind() == std::io::ErrorKind::WouldBlock {
             format!("NTP 응답 시간 초과 ({server}:{port}, {timeout_sec:.1}s)")
         } else {
             format!("NTP 네트워크 오류 ({server}:{port}): {e}")
+        };
+        SampleQueryErr {
+            network_down: is_network_down_error(&e),
+            message: msg,
         }
     })?;
     let elapsed = t1_mono.elapsed().as_secs_f64();
     let t4_wall = t1_wall + elapsed;
 
     if n < NTP_PACKET_SIZE {
-        return Err(format!("잘못된 NTP 패킷 크기: {n} bytes"));
+        return Err(SampleQueryErr {
+            network_down: false,
+            message: format!("잘못된 NTP 패킷 크기: {n} bytes"),
+        });
     }
 
     let first = buf[0];
@@ -102,7 +129,10 @@ pub fn query_ntp_once_addr(
     let stratum = buf[1];
 
     if resp_mode != 4 && resp_mode != 5 {
-        return Err(format!("예상치 못한 NTP 응답 모드: {resp_mode}"));
+        return Err(SampleQueryErr {
+            network_down: false,
+            message: format!("예상치 못한 NTP 응답 모드: {resp_mode}"),
+        });
     }
 
     let recv_sec = u32::from_be_bytes([buf[32], buf[33], buf[34], buf[35]]);
@@ -111,7 +141,10 @@ pub fn query_ntp_once_addr(
     let tx_frac_resp = u32::from_be_bytes([buf[44], buf[45], buf[46], buf[47]]);
 
     if tx_sec_resp == 0 && tx_frac_resp == 0 {
-        return Err("NTP 서버 전송 시각이 0입니다.".to_string());
+        return Err(SampleQueryErr {
+            network_down: false,
+            message: "NTP 서버 전송 시각이 0입니다.".to_string(),
+        });
     }
 
     let t2 = if recv_sec != 0 {
@@ -147,7 +180,7 @@ pub fn query_ntp_best(
     timeout_sec: f64,
     samples: usize,
 ) -> Result<NtpSample, String> {
-    // Resolve once so all samples hit the same IP without repeated DNS lookup / pool hopping
+    // Resolve fresh on every sync cycle so DNS/NIC recovery works automatically after boot or cable replug
     let target_str = format!("{server}:{port}");
     let addr = target_str
         .to_socket_addrs()
@@ -160,7 +193,7 @@ pub fn query_ntp_best(
     let mut last_err: Option<String> = None;
 
     for i in 0..count {
-        match query_ntp_once_addr(server, port, addr, version, timeout_sec) {
+        match query_ntp_once_addr_inner(server, port, addr, version, timeout_sec) {
             Ok(sample) => {
                 let replace = match &best {
                     Some(b) => sample.rtt_ms < b.rtt_ms,
@@ -170,7 +203,14 @@ pub fn query_ntp_best(
                     best = Some(sample);
                 }
             }
-            Err(e) => last_err = Some(e),
+            Err(e) => {
+                let net_down = e.network_down;
+                last_err = Some(e.message);
+                // Abort remaining samples immediately if OS reports NIC/network unreachable
+                if net_down {
+                    break;
+                }
+            }
         }
         if i + 1 < count {
             // 250ms spacing avoids burst rate-limiting on embedded GPS NTP servers

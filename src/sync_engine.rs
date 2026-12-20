@@ -2,7 +2,7 @@ use crate::config::{SyncConfig, SyncMode};
 use crate::logger::AppLogger;
 use crate::ntp_client::{query_ntp_best, NtpSample};
 use crate::win_time::set_windows_utc_time;
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration as ChronoDuration, FixedOffset, Timelike, Utc};
 
 pub const SECONDS_PER_DAY: f64 = 86_400.0;
 pub const HALF_DAY_SECONDS: f64 = 43_200.0;
@@ -40,7 +40,7 @@ impl SyncStatus {
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct SyncResult {
-    pub timestamp_local: DateTime<Local>,
+    pub timestamp_ref: DateTime<FixedOffset>,
     pub status: SyncStatus,
     pub message: String,
     pub mode: SyncMode,
@@ -116,11 +116,12 @@ pub fn run_sync_once(
     ignore_blackout: bool,
     logger: Option<&AppLogger>,
 ) -> SyncResult {
+    let ref_now = Utc::now().with_timezone(&config.resolved_fixed_offset());
     run_sync_with_hooks(
         config,
         force_dry_run,
         ignore_blackout,
-        Local::now(),
+        ref_now,
         |cfg| query_ntp_best(&cfg.ntp_server, cfg.ntp_port, cfg.ntp_version, cfg.timeout_sec, cfg.sample_count),
         set_windows_utc_time,
         logger,
@@ -131,7 +132,7 @@ pub fn run_sync_with_hooks<Q, S>(
     config: &SyncConfig,
     force_dry_run: bool,
     ignore_blackout: bool,
-    now_local: DateTime<Local>,
+    now_ref: DateTime<FixedOffset>,
     query_fn: Q,
     set_time_fn: S,
     logger: Option<&AppLogger>,
@@ -142,20 +143,22 @@ where
 {
     let dry_run = force_dry_run || config.dry_run;
 
-    // 1. Blackout checks (daily midnight window & top-of-hour window)
+    // 1. Blackout checks (daily midnight window & top-of-hour window, evaluated in configured reference timezone)
     if !ignore_blackout && !force_dry_run {
         if config.blackout_enabled
-            && is_in_blackout_window(now_local.hour(), config.blackout_start_hour, config.blackout_end_hour)
+            && is_in_blackout_window(now_ref.hour(), config.blackout_start_hour, config.blackout_end_hour)
         {
             let msg = format!(
-                "제외 시간대({:02}:00~{:02}:00)이므로 동기화를 건너뜁니다.",
-                config.blackout_start_hour, config.blackout_end_hour
+                "제외 시간대({:02}:00~{:02}:00, {})이므로 동기화를 건너뜁니다.",
+                config.blackout_start_hour,
+                config.blackout_end_hour,
+                config.timezone_label()
             );
             if let Some(log) = logger {
                 log.info(&format!("[SKIPPED_BLACKOUT] {msg}"));
             }
             return SyncResult {
-                timestamp_local: now_local,
+                timestamp_ref: now_ref,
                 status: SyncStatus::SkippedBlackout,
                 message: msg,
                 mode: config.sync_mode,
@@ -172,22 +175,23 @@ where
 
         if config.hourly_blackout_enabled
             && is_in_hourly_blackout(
-                now_local.minute(),
+                now_ref.minute(),
                 config.hourly_blackout_before_min,
                 config.hourly_blackout_after_min,
             )
         {
             let msg = format!(
-                "정시 전후 제외 구간(정시 전 {}분 ~ 정시 후 {}분, 현재 {:02}분)이므로 동기화를 건너뜁니다.",
+                "정시 전후 제외 구간(정시 전 {}분 ~ 정시 후 {}분, 현재 {:02}분, {})이므로 동기화를 건너뜁니다.",
                 config.hourly_blackout_before_min,
                 config.hourly_blackout_after_min,
-                now_local.minute()
+                now_ref.minute(),
+                config.timezone_label()
             );
             if let Some(log) = logger {
                 log.info(&format!("[SKIPPED_BLACKOUT] {msg}"));
             }
             return SyncResult {
-                timestamp_local: now_local,
+                timestamp_ref: now_ref,
                 status: SyncStatus::SkippedBlackout,
                 message: msg,
                 mode: config.sync_mode,
@@ -211,7 +215,7 @@ where
                 log.error(&format!("[ERROR] {err}"));
             }
             return SyncResult {
-                timestamp_local: now_local,
+                timestamp_ref: now_ref,
                 status: SyncStatus::Error,
                 message: err,
                 mode: config.sync_mode,
@@ -231,7 +235,7 @@ where
     let (corrected_utc, target_utc, eff_offset_ms) = compute_sync_plan(&sample, config);
 
     let make_res = |status: SyncStatus, message: String, applied: bool| SyncResult {
-        timestamp_local: now_local,
+        timestamp_ref: now_ref,
         status,
         message,
         mode: config.sync_mode,
@@ -399,6 +403,10 @@ mod tests {
         assert!(!is_in_hourly_blackout(59, 0, 5));
     }
 
+    fn kst(y: i32, m: u32, d: u32, h: u32, min: u32, s: u32) -> DateTime<FixedOffset> {
+        FixedOffset::east_opt(9 * 3600).unwrap().with_ymd_and_hms(y, m, d, h, min, s).unwrap()
+    }
+
     #[test]
     fn test_skips_in_hourly_blackout() {
         let cfg = SyncConfig {
@@ -408,13 +416,31 @@ mod tests {
             hourly_blackout_after_min: 10,
             ..Default::default()
         };
-        let now_before = Local.with_ymd_and_hms(2026, 12, 20, 14, 52, 0).unwrap();
+        let now_before = kst(2026, 12, 20, 14, 52, 0);
         let res1 = run_sync_with_hooks(&cfg, false, false, now_before, |_| panic!("must not query"), |_| Ok(()), None);
         assert_eq!(res1.status, SyncStatus::SkippedBlackout);
 
-        let now_after = Local.with_ymd_and_hms(2026, 12, 20, 15, 5, 0).unwrap();
+        let now_after = kst(2026, 12, 20, 15, 5, 0);
         let res2 = run_sync_with_hooks(&cfg, false, false, now_after, |_| panic!("must not query"), |_| Ok(()), None);
         assert_eq!(res2.status, SyncStatus::SkippedBlackout);
+    }
+
+    #[test]
+    fn test_manual_fixed_timezone_blackout() {
+        // UTC+00:00 at 23:30 should trigger 23~01 blackout even if local machine is KST (08:30)
+        let utc_offset = FixedOffset::east_opt(0).unwrap();
+        let now_utc = utc_offset.with_ymd_and_hms(2026, 12, 20, 23, 30, 0).unwrap();
+        let cfg = SyncConfig {
+            timezone_mode: crate::config::TimezoneMode::FixedOffset,
+            timezone_offset_min: 0,
+            blackout_enabled: true,
+            blackout_start_hour: 23,
+            blackout_end_hour: 1,
+            ..Default::default()
+        };
+        let res = run_sync_with_hooks(&cfg, false, false, now_utc, |_| panic!("must not query"), |_| Ok(()), None);
+        assert_eq!(res.status, SyncStatus::SkippedBlackout);
+        assert!(res.message.contains("UTC+00:00"));
     }
 
     #[test]
@@ -456,8 +482,8 @@ mod tests {
         let server_utc = local_utc + ChronoDuration::hours(2);
         let sample = make_sample(local_utc, server_utc, 10.0);
         let cfg = SyncConfig { max_offset_ms: 600_000.0, ..Default::default() };
-        let now_local = Local.with_ymd_and_hms(2026, 12, 20, 15, 30, 0).unwrap();
-        let res = run_sync_with_hooks(&cfg, false, false, now_local, |_| Ok(sample), |_| Ok(()), None);
+        let now_ref = kst(2026, 12, 20, 15, 30, 0);
+        let res = run_sync_with_hooks(&cfg, false, false, now_ref, |_| Ok(sample), |_| Ok(()), None);
         assert_eq!(res.status, SyncStatus::BlockedThreshold);
         assert!(!res.applied);
     }
@@ -465,8 +491,8 @@ mod tests {
     #[test]
     fn test_skips_in_blackout() {
         let cfg = SyncConfig { blackout_enabled: true, blackout_start_hour: 23, blackout_end_hour: 1, ..Default::default() };
-        let now_local = Local.with_ymd_and_hms(2026, 12, 20, 23, 15, 0).unwrap();
-        let res = run_sync_with_hooks(&cfg, false, false, now_local, |_| panic!("must not query"), |_| Ok(()), None);
+        let now_ref = kst(2026, 12, 20, 23, 15, 0);
+        let res = run_sync_with_hooks(&cfg, false, false, now_ref, |_| panic!("must not query"), |_| Ok(()), None);
         assert_eq!(res.status, SyncStatus::SkippedBlackout);
     }
 
@@ -476,8 +502,8 @@ mod tests {
         let server_utc = local_utc + ChronoDuration::milliseconds(5);
         let sample = make_sample(local_utc, server_utc, 10.0);
         let cfg = SyncConfig { min_offset_ms: 20.0, ..Default::default() };
-        let now_local = Local.with_ymd_and_hms(2026, 12, 20, 15, 30, 0).unwrap();
-        let res = run_sync_with_hooks(&cfg, false, false, now_local, |_| Ok(sample), |_| Ok(()), None);
+        let now_ref = kst(2026, 12, 20, 15, 30, 0);
+        let res = run_sync_with_hooks(&cfg, false, false, now_ref, |_| Ok(sample), |_| Ok(()), None);
         assert_eq!(res.status, SyncStatus::SkippedDeadband);
         assert!(!res.applied);
     }
@@ -504,9 +530,9 @@ mod tests {
             max_offset_ms: 600_000.0,
             ..Default::default()
         };
-        let now_local = Local.with_ymd_and_hms(2026, 12, 20, 15, 30, 0).unwrap();
+        let now_ref = kst(2026, 12, 20, 15, 30, 0);
         let mut applied_count = 0;
-        let res = run_sync_with_hooks(&cfg, false, false, now_local, |_| Ok(sample), |_| { applied_count += 1; Ok(()) }, None);
+        let res = run_sync_with_hooks(&cfg, false, false, now_ref, |_| Ok(sample), |_| { applied_count += 1; Ok(()) }, None);
         assert_eq!(res.status, SyncStatus::Synced);
         assert!(res.applied);
         assert_eq!(applied_count, 1);

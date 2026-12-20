@@ -1,6 +1,6 @@
 [package]
 name = "t_sync_rs"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 description = "T-Sync: GPS Rollover-aware Windows NTP Tray Client"
 

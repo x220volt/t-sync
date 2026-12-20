@@ -31,6 +31,13 @@ impl SyncMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimezoneMode {
+    Local,
+    FixedOffset,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncConfig {
@@ -50,7 +57,9 @@ pub struct SyncConfig {
     pub rollover_weeks: i32,
     pub manual_offset_ms: f64,
 
-    // Midnight & Hourly Blackout Windows (Local Time)
+    // Reference Timezone & Blackout Windows
+    pub timezone_mode: TimezoneMode,
+    pub timezone_offset_min: i32, // e.g. +540 = UTC+09:00, -300 = UTC-05:00
     pub blackout_enabled: bool,
     pub blackout_start_hour: u32,
     pub blackout_end_hour: u32,
@@ -85,6 +94,8 @@ impl Default for SyncConfig {
             sync_mode: SyncMode::Normal,
             rollover_weeks: 1024,
             manual_offset_ms: 0.0,
+            timezone_mode: TimezoneMode::Local,
+            timezone_offset_min: 540, // Default manual preset: UTC+09:00 (KST)
             blackout_enabled: true,
             blackout_start_hour: 23,
             blackout_end_hour: 1,
@@ -137,6 +148,7 @@ impl SyncConfig {
         self.sync_interval_sec = self.sync_interval_sec.clamp(1, 86400);
         self.rollover_weeks = self.rollover_weeks.clamp(-4096, 4096);
         self.manual_offset_ms = self.manual_offset_ms.clamp(-3_600_000.0, 3_600_000.0);
+        self.timezone_offset_min = self.timezone_offset_min.clamp(-720, 840); // UTC-12:00 .. UTC+14:00
         self.blackout_start_hour %= 24;
         self.blackout_end_hour %= 24;
         self.hourly_blackout_before_min = self.hourly_blackout_before_min.min(29);
@@ -146,6 +158,30 @@ impl SyncConfig {
         self.max_rtt_ms = self.max_rtt_ms.clamp(10.0, 30_000.0);
         self.log_max_mb = self.log_max_mb.clamp(1, 100);
         self.log_backup_count = self.log_backup_count.clamp(0, 20);
+    }
+
+    pub fn resolved_fixed_offset(&self) -> chrono::FixedOffset {
+        match self.timezone_mode {
+            TimezoneMode::Local => *chrono::Local::now().offset(),
+            TimezoneMode::FixedOffset => {
+                let secs = self.timezone_offset_min.clamp(-720, 840) * 60;
+                chrono::FixedOffset::east_opt(secs)
+                    .unwrap_or_else(|| *chrono::Local::now().offset())
+            }
+        }
+    }
+
+    pub fn timezone_label(&self) -> String {
+        let offset = self.resolved_fixed_offset();
+        let total_min = offset.local_minus_utc() / 60;
+        let sign = if total_min >= 0 { "+" } else { "-" };
+        let abs_min = total_min.abs();
+        let h = abs_min / 60;
+        let m = abs_min % 60;
+        match self.timezone_mode {
+            TimezoneMode::Local => format!("로컬 (UTC{sign}{h:02}:{m:02})"),
+            TimezoneMode::FixedOffset => format!("수동 (UTC{sign}{h:02}:{m:02})"),
+        }
     }
 
     pub fn load() -> Self {

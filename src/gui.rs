@@ -1,4 +1,6 @@
-use crate::config::{get_app_data_dir, get_log_path, SyncConfig, SyncMode, APP_NAME, APP_VERSION};
+use crate::config::{
+    get_app_data_dir, get_log_path, SyncConfig, SyncMode, TimezoneMode, APP_NAME, APP_VERSION,
+};
 use crate::logger::AppLogger;
 use crate::sync_engine::{
     is_in_blackout_window, is_in_hourly_blackout, run_sync_once, SyncResult, SyncStatus,
@@ -39,6 +41,7 @@ pub struct SharedState {
     pub config: SyncConfig,
     pub sync_in_progress: bool,
     pub seconds_until_next: u32,
+    pub consecutive_errors: u32,
     pub last_result: Option<SyncResult>,
     pub history: Vec<SyncResult>,
     pub really_quit: bool,
@@ -65,6 +68,8 @@ pub struct TSyncApp {
     edit_max_offset_str: String,
     edit_min_offset_str: String,
     edit_max_rtt_str: String,
+    edit_tz_hour: i32,
+    edit_tz_min: i32,
 
     notice_msg: Option<(String, bool, Instant)>,
     show_blackout_confirm: bool,
@@ -101,6 +106,7 @@ impl TSyncApp {
             config: config.clone(),
             sync_in_progress: false,
             seconds_until_next,
+            consecutive_errors: 0,
             last_result: None,
             history: Vec::new(),
             really_quit: false,
@@ -249,6 +255,8 @@ impl TSyncApp {
         });
 
         let (log_size_bytes, log_text) = logger.read_tail_lines(300);
+        let tz_h = config.timezone_offset_min / 60;
+        let tz_m = (config.timezone_offset_min.abs()) % 60;
 
         let app = Self {
             shared,
@@ -268,6 +276,8 @@ impl TSyncApp {
             edit_max_offset_str: format!("{:.0}", config.max_offset_ms),
             edit_min_offset_str: format!("{:.1}", config.min_offset_ms),
             edit_max_rtt_str: format!("{:.0}", config.max_rtt_ms),
+            edit_tz_hour: tz_h,
+            edit_tz_min: tz_m,
             edit_cfg: config,
             notice_msg: None,
             show_blackout_confirm: false,
@@ -399,6 +409,9 @@ impl TSyncApp {
         if let Ok(v) = self.edit_max_rtt_str.trim().parse::<f64>() {
             self.edit_cfg.max_rtt_ms = v;
         }
+        let tz_sign = if self.edit_tz_hour < 0 { -1 } else { 1 };
+        self.edit_cfg.timezone_offset_min =
+            (self.edit_tz_hour * 60) + (tz_sign * self.edit_tz_min.abs());
 
         let live_auto = self
             .shared
@@ -447,6 +460,31 @@ impl TSyncApp {
     }
 }
 
+struct SyncProgressGuard {
+    shared: Arc<Mutex<SharedState>>,
+    ctx: egui::Context,
+}
+
+impl Drop for SyncProgressGuard {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.shared.lock() {
+            st.sync_in_progress = false;
+        }
+        self.ctx.request_repaint();
+    }
+}
+
+fn retry_backoff_secs(consecutive_errors: u32, normal_interval: u32) -> u32 {
+    let retry = match consecutive_errors {
+        0 => normal_interval,
+        1 => 10,
+        2 => 20,
+        3 => 30,
+        _ => 60,
+    };
+    retry.min(normal_interval).max(5)
+}
+
 fn spawn_sync_worker(
     shared: Arc<Mutex<SharedState>>,
     logger: AppLogger,
@@ -456,8 +494,33 @@ fn spawn_sync_worker(
     ignore_blackout: bool,
 ) {
     std::thread::spawn(move || {
+        // Drop guard guarantees sync_in_progress is ALWAYS cleared even if worker panics
+        let _guard = SyncProgressGuard {
+            shared: Arc::clone(&shared),
+            ctx: ctx.clone(),
+        };
+
         let res = run_sync_once(&cfg, force_dry_run, ignore_blackout, Some(&logger));
         if let Ok(mut st) = shared.lock() {
+            if res.status == SyncStatus::Error {
+                st.consecutive_errors = st.consecutive_errors.saturating_add(1);
+                if st.config.auto_sync_enabled && !force_dry_run {
+                    let retry_sec = retry_backoff_secs(st.consecutive_errors, st.config.sync_interval_sec);
+                    st.seconds_until_next = retry_sec;
+                    logger.warn(&format!(
+                        "[RETRY] 네트워크/오류 감지 (연속 {}회) - {}초 후 자동 재시도 예정",
+                        st.consecutive_errors, retry_sec
+                    ));
+                }
+            } else {
+                if st.consecutive_errors > 0 {
+                    logger.info(&format!(
+                        "[RECOVERED] 네트워크 복구 후 정상 동작 재개 (이전 연속 오류 {}회 해소)",
+                        st.consecutive_errors
+                    ));
+                }
+                st.consecutive_errors = 0;
+            }
             st.sync_in_progress = false;
             st.last_result = Some(res.clone());
             st.history.insert(0, res);
@@ -723,28 +786,31 @@ impl eframe::App for TSyncApp {
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    let now = Local::now();
                     let reason = self
                         .shared
                         .lock()
                         .map(|st| {
+                            let ref_now = Utc::now().with_timezone(&st.config.resolved_fixed_offset());
+                            let tz_lbl = st.config.timezone_label();
                             if st.config.blackout_enabled
                                 && is_in_blackout_window(
-                                    now.hour(),
+                                    ref_now.hour(),
                                     st.config.blackout_start_hour,
                                     st.config.blackout_end_hour,
                                 )
                             {
                                 format!(
-                                    "현재 시각({})은 자정 제외 시간대({:02}:00~{:02}:00)입니다.",
-                                    now.format("%H:%M"),
+                                    "현재 기준 시각({}, {})은 자정 제외 시간대({:02}:00~{:02}:00)입니다.",
+                                    ref_now.format("%H:%M"),
+                                    tz_lbl,
                                     st.config.blackout_start_hour,
                                     st.config.blackout_end_hour
                                 )
                             } else {
                                 format!(
-                                    "현재 시각({})은 정시 전후 제외 구간(정시 전 {}분 ~ 정시 후 {}분)입니다.",
-                                    now.format("%H:%M"),
+                                    "현재 기준 시각({}, {})은 정시 전후 제외 구간(정시 전 {}분 ~ 정시 후 {}분)입니다.",
+                                    ref_now.format("%H:%M"),
+                                    tz_lbl,
                                     st.config.hourly_blackout_before_min,
                                     st.config.hourly_blackout_after_min
                                 )
@@ -770,7 +836,7 @@ impl eframe::App for TSyncApp {
 
 impl TSyncApp {
     fn render_dashboard(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let (cfg, in_progress, sec_left, last_res, history) = {
+        let (cfg, in_progress, sec_left, consec_err, last_res, history) = {
             let Ok(st) = self.shared.lock() else {
                 return;
             };
@@ -778,6 +844,7 @@ impl TSyncApp {
                 st.config.clone(),
                 st.sync_in_progress,
                 st.seconds_until_next,
+                st.consecutive_errors,
                 st.last_result.clone(),
                 st.history.clone(),
             )
@@ -839,8 +906,8 @@ impl TSyncApp {
                         .min_col_width(155.0)
                         .spacing([12.0, 5.0])
                         .show(ui, |ui| {
-                            let now_local = Local::now();
                             let now_utc = Utc::now();
+                            let now_ref = now_utc.with_timezone(&cfg.resolved_fixed_offset());
 
                             ui.label(RichText::new("NTP 서버").color(TEXT_MUTED));
                             ui.label(
@@ -849,8 +916,8 @@ impl TSyncApp {
                             );
                             ui.end_row();
 
-                            ui.label(RichText::new("Windows 시각 (로컬)").color(TEXT_MUTED));
-                            ui.monospace(now_local.format("%Y-%m-%d %H:%M:%S%.3f").to_string());
+                            ui.label(RichText::new(format!("기준 시각 ({})", cfg.timezone_label())).color(TEXT_MUTED));
+                            ui.monospace(now_ref.format("%Y-%m-%d %H:%M:%S%.3f").to_string());
                             ui.end_row();
 
                             ui.label(RichText::new("Windows 시각 (UTC)").color(TEXT_MUTED));
@@ -922,6 +989,12 @@ impl TSyncApp {
                         ui.label(RichText::new("꺼짐 (수동 모드)").strong().color(TEXT_MUTED));
                     } else if in_progress {
                         ui.label(RichText::new("동기화 진행 중...").strong().color(CLR_BLUE));
+                    } else if consec_err > 0 {
+                        ui.label(
+                            RichText::new(format!("복구 재시도 ({sec_left}초 후, 오류 {consec_err}회)"))
+                                .strong()
+                                .color(CLR_RED),
+                        );
                     } else if cfg.dry_run {
                         ui.label(
                             RichText::new(format!("실행 중 [Dry-Run] ({sec_left}초 후)"))
@@ -989,16 +1062,16 @@ impl TSyncApp {
                     .add_sized([w_sync, btn_h], egui::Button::new(sync_label))
                     .clicked()
                 {
-                    let now = Local::now();
+                    let ref_now = Utc::now().with_timezone(&cfg.resolved_fixed_offset());
                     let in_daily = cfg.blackout_enabled
                         && is_in_blackout_window(
-                            now.hour(),
+                            ref_now.hour(),
                             cfg.blackout_start_hour,
                             cfg.blackout_end_hour,
                         );
                     let in_hourly = cfg.hourly_blackout_enabled
                         && is_in_hourly_blackout(
-                            now.minute(),
+                            ref_now.minute(),
                             cfg.hourly_blackout_before_min,
                             cfg.hourly_blackout_after_min,
                         );
@@ -1073,7 +1146,7 @@ impl TSyncApp {
                                 ui.end_row();
                             } else {
                                 for item in &history {
-                                    ui.monospace(item.timestamp_local.format("%H:%M:%S").to_string());
+                                    ui.monospace(item.timestamp_ref.format("%H:%M:%S").to_string());
                                     let st_color = match item.status {
                                         SyncStatus::Synced | SyncStatus::SkippedDeadband => CLR_GREEN,
                                         SyncStatus::DryRun | SyncStatus::SkippedBlackout => CLR_AMBER,
@@ -1228,10 +1301,80 @@ impl TSyncApp {
 
                 ui.add_space(8.0);
 
-                // 3. Blackout Windows (Daily Midnight + Top-of-Hour)
+                // 3. Reference Timezone & Blackout Windows
                 full_width_card(ui, |ui| {
-                    ui.label(RichText::new("3. 동기화 제외 시간대 설정 (로컬 시각 기준)").size(14.0).strong());
+                    ui.label(
+                        RichText::new("3. 기준 시간대 및 동기화 제외 시간대 설정")
+                            .size(14.0)
+                            .strong(),
+                    );
                     ui.add_space(4.0);
+
+                    let local_off = *Local::now().offset();
+                    let loc_min = local_off.local_minus_utc() / 60;
+                    let loc_sign = if loc_min >= 0 { "+" } else { "-" };
+                    let loc_label = format!(
+                        "시스템 로컬 시간대 사용 (기본, 현재 UTC{}{:02}:{:02})",
+                        loc_sign,
+                        loc_min.abs() / 60,
+                        loc_min.abs() % 60
+                    );
+
+                    ui.horizontal(|ui| {
+                        ui.radio_value(
+                            &mut self.edit_cfg.timezone_mode,
+                            TimezoneMode::Local,
+                            loc_label,
+                        );
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.radio_value(
+                            &mut self.edit_cfg.timezone_mode,
+                            TimezoneMode::FixedOffset,
+                            "수동 시간대 지정 (고정 UTC 오프셋):",
+                        );
+                        ui.add_enabled_ui(self.edit_cfg.timezone_mode == TimezoneMode::FixedOffset, |ui| {
+                            ui.label("UTC");
+                            ui.add(
+                                egui::DragValue::new(&mut self.edit_tz_hour)
+                                    .range(-12..=14)
+                                    .suffix(" 시"),
+                            );
+                            ui.add(
+                                egui::DragValue::new(&mut self.edit_tz_min)
+                                    .range(0..=45)
+                                    .speed(15)
+                                    .suffix(" 분"),
+                            );
+                            let sign = if self.edit_tz_hour < 0 { "-" } else { "+" };
+                            let total_min = (self.edit_tz_hour * 60)
+                                + (if self.edit_tz_hour < 0 { -1 } else { 1 } * self.edit_tz_min.abs());
+                            let preview_now = chrono::FixedOffset::east_opt(total_min.clamp(-720, 840) * 60)
+                                .map(|off| Utc::now().with_timezone(&off).format("%H:%M:%S").to_string())
+                                .unwrap_or_else(|| "-".to_string());
+                            ui.label(
+                                RichText::new(format!(
+                                    "(= UTC{}{:02}:{:02}, 현재 {})",
+                                    sign,
+                                    self.edit_tz_hour.abs(),
+                                    self.edit_tz_min.abs(),
+                                    preview_now
+                                ))
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+
+                    ui.label(
+                        RichText::new("※ 자정 회피·정시 전후 제외 판정은 위 기준 시간대를 사용하며, 실제 시간 오차 계산과 Windows 시계 적용은 항상 UTC 기준으로 처리되어 서머타임 영향을 받지 않습니다.")
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut self.edit_cfg.blackout_enabled, "자정 회피 시간대 사용");
                         ui.add_space(16.0);
