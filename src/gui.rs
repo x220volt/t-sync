@@ -1,7 +1,9 @@
 use crate::config::{
-    get_app_data_dir, get_log_path, SyncConfig, SyncMode, TimezoneMode, APP_NAME, APP_VERSION,
+    get_app_data_dir, get_log_path, SyncConfig, SyncMode, TimeSource, TimezoneMode, APP_NAME,
+    APP_VERSION,
 };
 use crate::logger::AppLogger;
+use crate::nmea_client::list_available_com_ports;
 use crate::sync_engine::{
     is_in_blackout_window, is_in_hourly_blackout, run_sync_once, SyncResult, SyncStatus,
 };
@@ -70,6 +72,10 @@ pub struct TSyncApp {
     edit_max_rtt_str: String,
     edit_tz_hour: i32,
     edit_tz_min: i32,
+    edit_nmea_baud_str: String,
+    edit_nmea_tcp_port_str: String,
+    edit_nmea_udp_port_str: String,
+    available_com_ports: Vec<String>,
 
     notice_msg: Option<(String, bool, Instant)>,
     show_blackout_confirm: bool,
@@ -278,6 +284,10 @@ impl TSyncApp {
             edit_max_rtt_str: format!("{:.0}", config.max_rtt_ms),
             edit_tz_hour: tz_h,
             edit_tz_min: tz_m,
+            edit_nmea_baud_str: config.nmea_baud_rate.to_string(),
+            edit_nmea_tcp_port_str: config.nmea_tcp_port.to_string(),
+            edit_nmea_udp_port_str: config.nmea_udp_port.to_string(),
+            available_com_ports: list_available_com_ports(),
             edit_cfg: config,
             notice_msg: None,
             show_blackout_confirm: false,
@@ -409,6 +419,15 @@ impl TSyncApp {
         if let Ok(v) = self.edit_max_rtt_str.trim().parse::<f64>() {
             self.edit_cfg.max_rtt_ms = v;
         }
+        if let Ok(v) = self.edit_nmea_baud_str.trim().parse::<u32>() {
+            self.edit_cfg.nmea_baud_rate = v;
+        }
+        if let Ok(v) = self.edit_nmea_tcp_port_str.trim().parse::<u16>() {
+            self.edit_cfg.nmea_tcp_port = v;
+        }
+        if let Ok(v) = self.edit_nmea_udp_port_str.trim().parse::<u16>() {
+            self.edit_cfg.nmea_udp_port = v;
+        }
         let tz_sign = if self.edit_tz_hour < 0 { -1 } else { 1 };
         self.edit_cfg.timezone_offset_min =
             (self.edit_tz_hour * 60) + (tz_sign * self.edit_tz_min.abs());
@@ -429,6 +448,9 @@ impl TSyncApp {
         self.edit_max_offset_str = format!("{:.0}", self.edit_cfg.max_offset_ms);
         self.edit_min_offset_str = format!("{:.1}", self.edit_cfg.min_offset_ms);
         self.edit_max_rtt_str = format!("{:.0}", self.edit_cfg.max_rtt_ms);
+        self.edit_nmea_baud_str = self.edit_cfg.nmea_baud_rate.to_string();
+        self.edit_nmea_tcp_port_str = self.edit_cfg.nmea_tcp_port.to_string();
+        self.edit_nmea_udp_port_str = self.edit_cfg.nmea_udp_port.to_string();
 
         match self.edit_cfg.save() {
             Ok(()) => {
@@ -442,9 +464,8 @@ impl TSyncApp {
                 self.logger
                     .reconfigure(self.edit_cfg.log_max_mb, self.edit_cfg.log_backup_count);
                 self.logger.info(&format!(
-                    "Settings saved: server={}:{} mode={:?} rollover_weeks={} interval={}s dry_run={}",
-                    self.edit_cfg.ntp_server,
-                    self.edit_cfg.ntp_port,
+                    "Settings saved: source={} mode={:?} rollover_weeks={} interval={}s dry_run={}",
+                    self.edit_cfg.source_summary(),
                     self.edit_cfg.sync_mode,
                     self.edit_cfg.rollover_weeks,
                     self.edit_cfg.sync_interval_sec,
@@ -909,11 +930,8 @@ impl TSyncApp {
                             let now_utc = Utc::now();
                             let now_ref = now_utc.with_timezone(&cfg.resolved_fixed_offset());
 
-                            ui.label(RichText::new("NTP 서버").color(TEXT_MUTED));
-                            ui.label(
-                                RichText::new(format!("{}:{} (v{})", cfg.ntp_server, cfg.ntp_port, cfg.ntp_version))
-                                    .strong(),
-                            );
+                            ui.label(RichText::new("시간 소스").color(TEXT_MUTED));
+                            ui.label(RichText::new(cfg.source_summary()).strong());
                             ui.end_row();
 
                             ui.label(RichText::new(format!("기준 시각 ({})", cfg.timezone_label())).color(TEXT_MUTED));
@@ -924,7 +942,7 @@ impl TSyncApp {
                             ui.monospace(format!("{} UTC", now_utc.format("%Y-%m-%d %H:%M:%S%.3f")));
                             ui.end_row();
 
-                            ui.label(RichText::new("NTP 원본 시각 (UTC)").color(TEXT_MUTED));
+                            ui.label(RichText::new("수신 원본 시각 (UTC)").color(TEXT_MUTED));
                             let raw_str = last_res
                                 .as_ref()
                                 .and_then(|r| r.raw_server_utc)
@@ -944,13 +962,20 @@ impl TSyncApp {
 
                             ui.label(RichText::new("네트워크 / 메타").color(TEXT_MUTED));
                             if let Some(ref r) = last_res {
-                                if let Some(rtt) = r.rtt_ms {
-                                    ui.label(format!(
-                                        "RTT {:.2} ms  |  Stratum {}  |  LI {}",
-                                        rtt,
-                                        r.stratum.unwrap_or(0),
-                                        r.leap_indicator.unwrap_or(0)
-                                    ));
+                                if cfg.time_source == TimeSource::Ntp {
+                                    if let Some(rtt) = r.rtt_ms {
+                                        ui.label(format!(
+                                            "RTT {:.2} ms  |  Stratum {}  |  LI {}",
+                                            rtt,
+                                            r.stratum.unwrap_or(0),
+                                            r.leap_indicator.unwrap_or(0)
+                                        ));
+                                    } else {
+                                        ui.label("-");
+                                    }
+                                } else if let Some(ref detail) = r.source_detail {
+                                    let fix_lbl = if r.leap_indicator == Some(0) { "Fix 정상" } else { "Fix 무효" };
+                                    ui.label(format!("{detail}  |  {fix_lbl}"));
                                 } else {
                                     ui.label("-");
                                 }
@@ -1180,44 +1205,154 @@ impl TSyncApp {
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // 1. NTP Server & Interval
+                // 1. Time Source (NTP / NMEA Serial / TCP / UDP) & Interval
                 full_width_card(ui, |ui| {
-                    ui.label(RichText::new("1. NTP 서버 및 주기 설정").size(14.0).strong());
+                    ui.label(RichText::new("1. 시간 소스 및 주기 설정").size(14.0).strong());
                     ui.add_space(4.0);
-                    egui::Grid::new("set_ntp")
+
+                    ui.horizontal_wrapped(|ui| {
+                        for src in [
+                            TimeSource::Ntp,
+                            TimeSource::NmeaSerial,
+                            TimeSource::NmeaTcp,
+                            TimeSource::NmeaUdp,
+                        ] {
+                            ui.radio_value(&mut self.edit_cfg.time_source, src, src.label_ko());
+                        }
+                    });
+                    ui.add_space(4.0);
+
+                    egui::Grid::new("set_source")
                         .num_columns(2)
                         .min_col_width(185.0)
                         .spacing([12.0, 6.0])
                         .show(ui, |ui| {
-                            ui.label("NTP 서버 주소");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.edit_cfg.ntp_server)
-                                    .desired_width(280.0)
-                                    .hint_text("예: 192.168.0.10 또는 pool.ntp.org"),
-                            );
-                            ui.end_row();
+                            match self.edit_cfg.time_source {
+                                TimeSource::Ntp => {
+                                    ui.label("NTP 서버 주소");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.edit_cfg.ntp_server)
+                                            .desired_width(280.0)
+                                            .hint_text("예: 192.168.0.10 또는 pool.ntp.org"),
+                                    );
+                                    ui.end_row();
 
-                            ui.label("포트 (UDP) / 버전");
-                            ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut self.edit_port_str).desired_width(70.0));
-                                ui.add_space(12.0);
-                                ui.radio_value(&mut self.edit_cfg.ntp_version, 3, "NTP v3");
-                                ui.radio_value(&mut self.edit_cfg.ntp_version, 4, "NTP v4");
-                            });
-                            ui.end_row();
+                                    ui.label("포트 (UDP) / 버전");
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::TextEdit::singleline(&mut self.edit_port_str).desired_width(70.0));
+                                        ui.add_space(12.0);
+                                        ui.radio_value(&mut self.edit_cfg.ntp_version, 3, "NTP v3");
+                                        ui.radio_value(&mut self.edit_cfg.ntp_version, 4, "NTP v4");
+                                    });
+                                    ui.end_row();
 
-                            ui.label("응답 타임아웃 / 샘플 수");
-                            ui.horizontal(|ui| {
-                                ui.add(egui::TextEdit::singleline(&mut self.edit_timeout_str).desired_width(70.0));
-                                ui.label("초");
-                                ui.add_space(16.0);
-                                ui.add(
-                                    egui::DragValue::new(&mut self.edit_cfg.sample_count)
-                                        .range(1..=7)
-                                        .suffix(" 회 (최소 RTT 채택)"),
-                                );
-                            });
-                            ui.end_row();
+                                    ui.label("응답 타임아웃 / 샘플 수");
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::TextEdit::singleline(&mut self.edit_timeout_str).desired_width(70.0));
+                                        ui.label("초");
+                                        ui.add_space(16.0);
+                                        ui.add(
+                                            egui::DragValue::new(&mut self.edit_cfg.sample_count)
+                                                .range(1..=7)
+                                                .suffix(" 회 (최소 RTT 채택)"),
+                                        );
+                                    });
+                                    ui.end_row();
+                                }
+                                TimeSource::NmeaSerial => {
+                                    ui.label("COM 시리얼 포트");
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.edit_cfg.nmea_com_port)
+                                                .desired_width(80.0)
+                                                .hint_text("COM3"),
+                                        );
+                                        if ui.button("포트 스캔").clicked() {
+                                            self.available_com_ports = list_available_com_ports();
+                                        }
+                                        if self.available_com_ports.is_empty() {
+                                            ui.label(RichText::new("(감지된 COM 포트 없음)").color(TEXT_MUTED));
+                                        } else {
+                                            for p in &self.available_com_ports {
+                                                if ui.small_button(p).clicked() {
+                                                    self.edit_cfg.nmea_com_port = p.clone();
+                                                }
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("보드레이트 (bps)");
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.edit_nmea_baud_str)
+                                                .desired_width(80.0),
+                                        );
+                                        for b in [4800u32, 9600, 19200, 38400, 57600, 115200] {
+                                            if ui.small_button(b.to_string()).clicked() {
+                                                self.edit_nmea_baud_str = b.to_string();
+                                            }
+                                        }
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("수신 타임아웃 / Fix 검증");
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::TextEdit::singleline(&mut self.edit_timeout_str).desired_width(70.0));
+                                        ui.label("초");
+                                        ui.add_space(12.0);
+                                        ui.checkbox(
+                                            &mut self.edit_cfg.nmea_require_valid_fix,
+                                            "GPS 유효 수신(Fix=A)만 허용",
+                                        );
+                                    });
+                                    ui.end_row();
+                                }
+                                TimeSource::NmeaTcp => {
+                                    ui.label("NMEA TCP 서버 주소");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.edit_cfg.nmea_tcp_host)
+                                            .desired_width(240.0)
+                                            .hint_text("예: 192.168.0.50"),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label("TCP 포트 / 타임아웃");
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::TextEdit::singleline(&mut self.edit_nmea_tcp_port_str).desired_width(80.0));
+                                        ui.add_space(12.0);
+                                        ui.label("타임아웃:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.edit_timeout_str).desired_width(60.0));
+                                        ui.label("초");
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("GPS Fix 검증");
+                                    ui.checkbox(
+                                        &mut self.edit_cfg.nmea_require_valid_fix,
+                                        "GPS 유효 수신(Fix=A)만 허용 ($ZDA / $RMC 지원)",
+                                    );
+                                    ui.end_row();
+                                }
+                                TimeSource::NmeaUdp => {
+                                    ui.label("NMEA UDP 수신 포트");
+                                    ui.horizontal(|ui| {
+                                        ui.add(egui::TextEdit::singleline(&mut self.edit_nmea_udp_port_str).desired_width(80.0));
+                                        ui.add_space(12.0);
+                                        ui.label("타임아웃:");
+                                        ui.add(egui::TextEdit::singleline(&mut self.edit_timeout_str).desired_width(60.0));
+                                        ui.label("초");
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("GPS Fix 검증");
+                                    ui.checkbox(
+                                        &mut self.edit_cfg.nmea_require_valid_fix,
+                                        "GPS 유효 수신(Fix=A)만 허용 ($ZDA / $RMC 지원)",
+                                    );
+                                    ui.end_row();
+                                }
+                            }
 
                             ui.label("동기화 주기");
                             ui.horizontal(|ui| {
@@ -1232,6 +1367,15 @@ impl TSyncApp {
                             });
                             ui.end_row();
                         });
+
+                    if self.edit_cfg.time_source != TimeSource::Ntp {
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new("※ NMEA-0183 ($GPZDA/$GNZDA, $GPRMC/$GNRMC, 시간만 싱크 시 $GPGGA) 자동 파싱 및 XOR 체크섬 검증 지원. 직렬 지연 보정은 아래 '추가 수동 오프셋(ms)'을 활용하세요.")
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                    }
                 });
 
                 ui.add_space(8.0);

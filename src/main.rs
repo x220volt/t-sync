@@ -3,6 +3,7 @@
 mod config;
 mod gui;
 mod logger;
+mod nmea_client;
 mod ntp_client;
 mod sync_engine;
 mod tray;
@@ -34,8 +35,9 @@ fn main() -> eframe::Result<()> {
     let config = SyncConfig::load();
     let logger = AppLogger::new(config.log_max_mb, config.log_backup_count);
     logger.info(&format!(
-        "Starting {APP_NAME} v{APP_VERSION} (server={}, mode={:?})",
-        config.ntp_server, config.sync_mode
+        "Starting {APP_NAME} v{APP_VERSION} (source={}, mode={:?})",
+        config.source_summary(),
+        config.sync_mode
     ));
 
     let icon_rgba = make_clock_rgba(TrayColor::Off, 32);

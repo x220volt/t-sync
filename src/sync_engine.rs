@@ -1,5 +1,6 @@
-use crate::config::{SyncConfig, SyncMode};
+use crate::config::{SyncConfig, SyncMode, TimeSource};
 use crate::logger::AppLogger;
+use crate::nmea_client::query_nmea;
 use crate::ntp_client::{query_ntp_best, NtpSample};
 use crate::win_time::set_windows_utc_time;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, FixedOffset, Timelike, Utc};
@@ -51,6 +52,7 @@ pub struct SyncResult {
     pub rtt_ms: Option<f64>,
     pub stratum: Option<u8>,
     pub leap_indicator: Option<u8>,
+    pub source_detail: Option<String>,
     pub applied: bool,
 }
 
@@ -122,7 +124,16 @@ pub fn run_sync_once(
         force_dry_run,
         ignore_blackout,
         ref_now,
-        |cfg| query_ntp_best(&cfg.ntp_server, cfg.ntp_port, cfg.ntp_version, cfg.timeout_sec, cfg.sample_count),
+        |cfg| match cfg.time_source {
+            TimeSource::Ntp => query_ntp_best(
+                &cfg.ntp_server,
+                cfg.ntp_port,
+                cfg.ntp_version,
+                cfg.timeout_sec,
+                cfg.sample_count,
+            ),
+            TimeSource::NmeaSerial | TimeSource::NmeaTcp | TimeSource::NmeaUdp => query_nmea(cfg),
+        },
         set_windows_utc_time,
         logger,
     )
@@ -169,6 +180,7 @@ where
                 rtt_ms: None,
                 stratum: None,
                 leap_indicator: None,
+                source_detail: None,
                 applied: false,
             };
         }
@@ -202,12 +214,13 @@ where
                 rtt_ms: None,
                 stratum: None,
                 leap_indicator: None,
+                source_detail: None,
                 applied: false,
             };
         }
     }
 
-    // 2. Query NTP
+    // 2. Query NTP / NMEA source
     let sample = match query_fn(config) {
         Ok(s) => s,
         Err(err) => {
@@ -226,6 +239,7 @@ where
                 rtt_ms: None,
                 stratum: None,
                 leap_indicator: None,
+                source_detail: None,
                 applied: false,
             };
         }
@@ -246,11 +260,15 @@ where
         rtt_ms: Some(sample.rtt_ms),
         stratum: Some(sample.stratum),
         leap_indicator: Some(sample.leap_indicator),
+        source_detail: Some(sample.server.clone()),
         applied,
     };
 
-    // 3. NTP flags guard
-    if !config.ignore_unsync_flags && (sample.leap_indicator == 3 || sample.stratum == 0 || sample.stratum == 16) {
+    // 3. NTP flags guard (applies to NTP source)
+    if config.time_source == TimeSource::Ntp
+        && !config.ignore_unsync_flags
+        && (sample.leap_indicator == 3 || sample.stratum == 0 || sample.stratum == 16)
+    {
         let msg = format!(
             "NTP 서버 비정상 플래그 감지 (Stratum={}, LI={}) - 동기화 차단",
             sample.stratum, sample.leap_indicator
@@ -261,8 +279,8 @@ where
         return make_res(SyncStatus::BlockedFlags, msg, false);
     }
 
-    // 4. RTT guard
-    if sample.rtt_ms > config.max_rtt_ms {
+    // 4. RTT guard (applies to NTP source)
+    if config.time_source == TimeSource::Ntp && sample.rtt_ms > config.max_rtt_ms {
         let msg = format!(
             "네트워크 지연(RTT) 초과: {:.1} ms > {:.1} ms - 동기화 차단",
             sample.rtt_ms, config.max_rtt_ms

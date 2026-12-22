@@ -7,6 +7,26 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum TimeSource {
+    Ntp,
+    NmeaSerial,
+    NmeaTcp,
+    NmeaUdp,
+}
+
+impl TimeSource {
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            TimeSource::Ntp => "NTP 서버 (UDP)",
+            TimeSource::NmeaSerial => "NMEA 시리얼 (COM)",
+            TimeSource::NmeaTcp => "NMEA TCP 스트림",
+            TimeSource::NmeaUdp => "NMEA UDP 수신",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SyncMode {
     Normal,
     TimeOnly,
@@ -41,12 +61,23 @@ pub enum TimezoneMode {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SyncConfig {
+    // Time Source
+    pub time_source: TimeSource,
+
     // NTP Server
     pub ntp_server: String,
     pub ntp_port: u16,
     pub ntp_version: u8,
     pub timeout_sec: f64,
     pub sample_count: usize,
+
+    // NMEA GPS Source
+    pub nmea_com_port: String,
+    pub nmea_baud_rate: u32,
+    pub nmea_tcp_host: String,
+    pub nmea_tcp_port: u16,
+    pub nmea_udp_port: u16,
+    pub nmea_require_valid_fix: bool,
 
     // Sync Schedule
     pub sync_interval_sec: u32,
@@ -84,11 +115,18 @@ pub struct SyncConfig {
 impl Default for SyncConfig {
     fn default() -> Self {
         Self {
+            time_source: TimeSource::Ntp,
             ntp_server: "pool.ntp.org".to_string(),
             ntp_port: 123,
             ntp_version: 3,
             timeout_sec: 3.0,
             sample_count: 3,
+            nmea_com_port: "COM3".to_string(),
+            nmea_baud_rate: 9600,
+            nmea_tcp_host: "192.168.0.50".to_string(),
+            nmea_tcp_port: 10110,
+            nmea_udp_port: 10110,
+            nmea_require_valid_fix: true,
             sync_interval_sec: 300,
             auto_sync_enabled: false, // Off by default for safety
             sync_mode: SyncMode::Normal,
@@ -145,6 +183,21 @@ impl SyncConfig {
         self.ntp_version = if self.ntp_version >= 4 { 4 } else { 3 };
         self.timeout_sec = self.timeout_sec.clamp(0.5, 30.0);
         self.sample_count = self.sample_count.clamp(1, 7);
+        self.nmea_com_port = self.nmea_com_port.trim().to_uppercase();
+        if self.nmea_com_port.is_empty() {
+            self.nmea_com_port = "COM3".to_string();
+        }
+        self.nmea_baud_rate = self.nmea_baud_rate.clamp(1200, 921_600);
+        self.nmea_tcp_host = self.nmea_tcp_host.trim().to_string();
+        if self.nmea_tcp_host.is_empty() {
+            self.nmea_tcp_host = "192.168.0.50".to_string();
+        }
+        if self.nmea_tcp_port == 0 {
+            self.nmea_tcp_port = 10110;
+        }
+        if self.nmea_udp_port == 0 {
+            self.nmea_udp_port = 10110;
+        }
         self.sync_interval_sec = self.sync_interval_sec.clamp(1, 86400);
         self.rollover_weeks = self.rollover_weeks.clamp(-4096, 4096);
         self.manual_offset_ms = self.manual_offset_ms.clamp(-3_600_000.0, 3_600_000.0);
@@ -158,6 +211,15 @@ impl SyncConfig {
         self.max_rtt_ms = self.max_rtt_ms.clamp(10.0, 30_000.0);
         self.log_max_mb = self.log_max_mb.clamp(1, 100);
         self.log_backup_count = self.log_backup_count.clamp(0, 20);
+    }
+
+    pub fn source_summary(&self) -> String {
+        match self.time_source {
+            TimeSource::Ntp => format!("{}:{} (NTP v{})", self.ntp_server, self.ntp_port, self.ntp_version),
+            TimeSource::NmeaSerial => format!("{} @ {} bps (NMEA 시리얼)", self.nmea_com_port, self.nmea_baud_rate),
+            TimeSource::NmeaTcp => format!("{}:{} (NMEA TCP)", self.nmea_tcp_host, self.nmea_tcp_port),
+            TimeSource::NmeaUdp => format!("0.0.0.0:{} (NMEA UDP)", self.nmea_udp_port),
+        }
     }
 
     pub fn resolved_fixed_offset(&self) -> chrono::FixedOffset {
